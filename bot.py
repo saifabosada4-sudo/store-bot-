@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# بوت متجر — النسخة النهائية المطلقة
+# بوت متجر — النسخة النهائية (بالألوان وبدون أخطاء)
 import json, time, asyncio, random, csv, io, html, logging, uuid
 from datetime import datetime, timezone
 from pathlib import Path
