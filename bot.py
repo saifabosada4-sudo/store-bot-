@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-# بوت متجر — النسخة النهائية المطلقة (0 أخطاء)
+# بوت متجر — النسخة النهائية المطلقة
 import json, time, asyncio, random, csv, io, html, logging, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice,
                       BotCommand, BotCommandScopeChat)
-from telegram.error import BadRequest, FloodWait, Forbidden
+from telegram.error import BadRequest, RetryAfter, Forbidden
 from telegram.ext import (Application, ContextTypes, ConversationHandler,
     MessageHandler, CallbackQueryHandler, CommandHandler,
     PreCheckoutQueryHandler, filters)
@@ -22,7 +22,6 @@ logger = logging.getLogger(__name__)
 DATA = Path("store_data"); DATA.mkdir(exist_ok=True)
 def F(n): return DATA / f"{n}.json"
 
-# ============ حل مشكلة اللوك (أمان تام) ============
 _locks = {}
 def get_lock(name):
     if name not in _locks:
@@ -38,7 +37,6 @@ async def save_async(name, data):
         with open(F(name), "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
-# ============ تحميل البيانات ============
 products  = load(F("products"), {})
 users     = load(F("users"), {})
 ratings   = load(F("ratings"), {})
@@ -63,7 +61,6 @@ config.setdefault("flash_sale", {"active": False, "discount": 0, "ends": 0})
 config.setdefault("lottery_ticket_price", 50)
 config.setdefault("daily_quests", [{"id":"buy","text":"اشتري منتج","reward":20},{"id":"rate","text":"قيّم منتج","reward":10},{"id":"daily","text":"خد هديتك","reward":5}])
 
-# ============ دوال مساعدة ============
 def is_admin(uid): return uid == ADMIN_ID
 
 def get_user(uid):
@@ -74,7 +71,6 @@ def get_user(uid):
             "purchases":[],"wheel_last":0,"mystery_last":0,"quests":{},
             "birthday":None,"lang":"ar","first_name":""}
     u = users[uid]
-    # تصحيح مشكلة joined (بنحط القيمة الحالية بس لو مش موجودة خالص)
     if "joined" not in u: u["joined"] = int(time.time())
     defaults = {"points":0,"last_daily":0,"streak":0,"last_streak":0,"referred_by":None,
         "banned":False,"purchases":[],"wheel_last":0,"mystery_last":0,"quests":{},
@@ -111,7 +107,6 @@ async def safe_edit(msg, text, kb=None, parse_mode=None):
         try: await msg.edit_caption(caption=text, reply_markup=kb, parse_mode=parse_mode)
         except BadRequest: pass
 
-# ============ كيبورد ============
 def short_name(name, price):
     txt = f"{name} - {price}"
     return txt[:64] if len(txt) > 64 else txt
@@ -404,7 +399,6 @@ async def view_q(update, context):
           [InlineKeyboardButton("⭐ قيّم", callback_data=f"rate_menu_{pid}", style="primary")],
           [InlineKeyboardButton("🔙 رجوع", callback_data="shop", style="danger")]]
     
-    # حل التراكم: إرسال رسالة جديدة ومسح القديمة
     try:
         if p.get("photo"):
             sent_msg = await q.message.reply_photo(p["photo"], caption=txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
@@ -490,7 +484,6 @@ async def bundle_selected(update, context):
         context.user_data["buy_amount"] = b["points"]
         context.user_data["buy_stars"] = b["stars"]
     except:
-        # لو حد لعب في الكود
         await buy_points_start(update, context)
         return BUY_PICK
 
@@ -521,8 +514,6 @@ async def buy_amount_recv(update, context):
 
 async def coupon_recv(update, context):
     code = update.message.text.strip().upper()
-    
-    # حماية لو الـ user_data اتمسح
     amount = context.user_data.get("buy_amount")
     base_stars = context.user_data.get("buy_stars")
     if not amount or not base_stars:
@@ -587,7 +578,6 @@ async def success_pay(update, context):
     pay = update.message.successful_payment
     uid = update.effective_user.id
     
-    # لو اتحظر فجأة، بنقوله
     if check_banned(uid):
         await update.message.reply_text("⚠️ تم الدفع ولكن حسابك محظور. يرجى التواصل مع الدعم.")
         return
@@ -604,7 +594,6 @@ async def success_pay(update, context):
     except: return
     
     payments[charge_id] = True
-    # تنظيف الـ payments لو كبرت
     if len(payments) > 1000:
         keys = list(payments.keys())
         for k in keys[:500]: del payments[k]
@@ -625,7 +614,7 @@ async def support_start(update, context):
 
 async def support_recv(update, context):
     uid = update.effective_user.id
-    tid = uuid.uuid4().hex[:6].upper() # معرف فريد وقصير
+    tid = uuid.uuid4().hex[:6].upper()
     msg = update.message
     text = msg.text or msg.caption or "📸 مرفق"
     
@@ -758,7 +747,7 @@ async def broadcast_recv(update, context):
     status = await msg.reply_text("⏳ جاري...")
     for uid in list(users.keys()):
         if users[uid].get("banned"): continue
-        while True: # حل مشكلة الـ FloodWait (بيعيد المحاولة)
+        while True:
             try:
                 if msg.photo: await context.bot.send_photo(int(uid), msg.photo[-1].file_id, caption=text or None)
                 elif msg.video: await context.bot.send_video(int(uid), msg.video.file_id, caption=text or None)
@@ -766,7 +755,7 @@ async def broadcast_recv(update, context):
                 else: await context.bot.send_message(int(uid), text)
                 sent += 1
                 break
-            except FloodWait as e:
+            except RetryAfter as e:
                 await asyncio.sleep(e.retry_after + 1)
             except Exception:
                 failed += 1
@@ -808,7 +797,6 @@ async def flash_sale_q(update, context):
         msg = "⚡ عرض ساعة! خصم 20%"
     await save_async("config", config)
     await q.answer(msg, show_alert=True)
-    # تعديل لوحة الأدمن بدون answer تاني
     await admin_panel_q(update, context, from_cmd=False, skip_answer=True)
 
 async def draw_lottery_q(update, context):
@@ -993,7 +981,6 @@ async def post_init(app: Application):
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("Exception while handling an update:", exc_info=context.error)
     try:
-        # بدون Markdown عشان ميكراشش
         err_txt = f"⚠️ خطأ في البوت:\n{str(context.error)}"
         await context.bot.send_message(ADMIN_ID, err_txt[:4000])
     except: pass
