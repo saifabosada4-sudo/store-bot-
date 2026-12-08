@@ -12,7 +12,7 @@ from telegram.ext import (Application, ContextTypes, ConversationHandler,
 
 # ============ الإعدادات ============
 # ⚠️ غير البيانات دي
-TOKEN = "8960795505:AAHW06zTO-8MR_-LdjHclT9xzx8lx-e_MIY"
+TOKEN = "8960795505:AAGlSXmmPbRFX09BQxDvuATY4PidrOnnt6g"
 ADMIN_ID = 7112513322
 BOT_USERNAME = "store54381bot"
 
