@@ -1,1110 +1,1120 @@
-# -*- coding: utf-8 -*-
-# بوت متجر — النسخة النهائية (بالألوان وبدون أخطاء)
-import json, time, asyncio, random, csv, io, html, logging, uuid
-from datetime import datetime, timezone
+# AI Store Bot V2 — ملف واحد
+# قاعدة البيانات SQLite + المتجر + النقاط + Telegram Stars + لوحة الإدارة
+
+import sqlite3
+import json
+import time
 from pathlib import Path
-from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice,
-                      BotCommand, BotCommandScopeChat)
-from telegram.error import BadRequest, RetryAfter, Forbidden
-from telegram.ext import (Application, ContextTypes, ConversationHandler,
-    MessageHandler, CallbackQueryHandler, CommandHandler,
-    PreCheckoutQueryHandler, filters)
+from contextlib import contextmanager
 
-# ============ الإعدادات ============
-# ⚠️ غير البيانات دي
-TOKEN = "8960795505:AAGlSXmmPbRFX09BQxDvuATY4PidrOnnt6g"
-ADMIN_ID = 7112513322
-BOT_USERNAME = "store54381bot"
+DB_PATH = Path("store_bot.sqlite3")
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-logger = logging.getLogger(__name__)
+def configure(path=None):
+    global DB_PATH
+    if path:
+        DB_PATH = Path(path)
 
-DATA = Path("store_data"); DATA.mkdir(exist_ok=True)
-def F(n): return DATA / f"{n}.json"
+@contextmanager
+def connect():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(DB_PATH, timeout=20)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA journal_mode = WAL")
+    try:
+        yield con
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
 
-_locks = {}
-def get_lock(name):
-    if name not in _locks:
-        _locks[name] = asyncio.Lock()
-    return _locks[name]
+def init_db():
+    with connect() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS users(
+            user_id INTEGER PRIMARY KEY,
+            first_name TEXT NOT NULL DEFAULT '',
+            points INTEGER NOT NULL DEFAULT 0 CHECK(points >= 0),
+            banned INTEGER NOT NULL DEFAULT 0,
+            joined_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS products(
+            product_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            price_points INTEGER NOT NULL CHECK(price_points > 0),
+            stock INTEGER NOT NULL DEFAULT -1,
+            file_type TEXT,
+            file_id TEXT,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS orders(
+            order_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            product_name TEXT NOT NULL,
+            quantity INTEGER NOT NULL DEFAULT 1,
+            total_points INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY(user_id) REFERENCES users(user_id)
+        );
+        CREATE TABLE IF NOT EXISTS payments(
+            charge_id TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            total_amount INTEGER NOT NULL,
+            points_added INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_invoices(
+            payload TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            points INTEGER NOT NULL,
+            stars INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS ledger(
+            ledger_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            change_amount INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            reference TEXT,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings(
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS coupons(
+            code TEXT PRIMARY KEY,
+            discount_percent INTEGER NOT NULL CHECK(discount_percent BETWEEN 1 AND 90),
+            max_uses INTEGER NOT NULL DEFAULT -1,
+            used_count INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            expires_at INTEGER,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS coupon_redemptions(
+            redemption_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            order_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            UNIQUE(code,user_id),
+            FOREIGN KEY(code) REFERENCES coupons(code),
+            FOREIGN KEY(user_id) REFERENCES users(user_id),
+            FOREIGN KEY(order_id) REFERENCES orders(order_id)
+        );
+        CREATE TABLE IF NOT EXISTS reviews(
+            review_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL UNIQUE,
+            user_id INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY(order_id) REFERENCES orders(order_id),
+            FOREIGN KEY(user_id) REFERENCES users(user_id),
+            FOREIGN KEY(product_id) REFERENCES products(product_id)
+        );
+        """)
+        order_cols = {r['name'] for r in c.execute("PRAGMA table_info(orders)").fetchall()}
+        if 'coupon_code' not in order_cols:
+            c.execute("ALTER TABLE orders ADD COLUMN coupon_code TEXT")
+        if 'discount_points' not in order_cols:
+            c.execute("ALTER TABLE orders ADD COLUMN discount_points INTEGER NOT NULL DEFAULT 0")
+        c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('daily_gift','20')")
+        c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('stars_per_100_points','90')")
 
-def load(p, d):
-    try: return json.load(open(p, encoding="utf-8")) if p.is_file() else d
-    except: return d
+def upsert_user(user_id, first_name):
+    now = int(time.time())
+    with connect() as c:
+        c.execute("""INSERT INTO users(user_id,first_name,joined_at) VALUES(?,?,?)
+        ON CONFLICT(user_id) DO UPDATE SET first_name=excluded.first_name""",
+        (user_id, first_name or "مستخدم", now))
 
-async def save_async(name, data):
-    async with get_lock(name):
-        with open(F(name), "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+def get_user(user_id):
+    with connect() as c:
+        row = c.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
+        return dict(row) if row else None
 
-products  = load(F("products"), {})
-users     = load(F("users"), {})
-ratings   = load(F("ratings"), {})
-coupons   = load(F("coupons"), {})
-tickets   = load(F("tickets"), {})
-purchases = load(F("purchases"), {})
-payments  = load(F("payments"), {})
-lottery   = load(F("lottery"), {"tickets": {}, "last_draw": 0, "pool": 0})
-config    = load(F("config"), {})
+def list_products(active_only=True):
+    with connect() as c:
+        q = "SELECT * FROM products" + (" WHERE active=1" if active_only else "") + " ORDER BY product_id DESC"
+        return [dict(r) for r in c.execute(q).fetchall()]
 
-config.setdefault("star_per_point", 1)
-config.setdefault("daily_gift", 20)
-config.setdefault("weekly_bonus", 100)
-config.setdefault("streak_bonus", 50)
-config.setdefault("referral_reward", 50)
-config.setdefault("referred_bonus", 25)
-config.setdefault("wheel_cooldown", 86400)
-config.setdefault("offers", [{"min":100,"discount":10},{"min":500,"discount":20},{"min":1000,"discount":30}])
-config.setdefault("bundles", [{"points":100,"stars":90},{"points":500,"stars":400},{"points":1000,"stars":700},{"points":5000,"stars":3000}])
-config.setdefault("levels", {"bronze":{"name":"🥉 برونزي","min":0,"discount":0},"silver":{"name":"🥈 فضي","min":500,"discount":5},"gold":{"name":"🥇 ذهبي","min":2000,"discount":10},"diamond":{"name":"💎 ماسي","min":5000,"discount":15}})
-config.setdefault("flash_sale", {"active": False, "discount": 0, "ends": 0})
-config.setdefault("lottery_ticket_price", 50)
-config.setdefault("daily_quests", [{"id":"buy","text":"اشتري منتج","reward":20},{"id":"rate","text":"قيّم منتج","reward":10},{"id":"daily","text":"خد هديتك","reward":5}])
+def get_product(product_id):
+    with connect() as c:
+        row = c.execute("SELECT * FROM products WHERE product_id=?", (product_id,)).fetchone()
+        return dict(row) if row else None
 
-def is_admin(uid): return uid == ADMIN_ID
+def add_product(name, description, price, stock, file_type=None, file_id=None):
+    with connect() as c:
+        cur = c.execute("""INSERT INTO products(name,description,price_points,stock,file_type,file_id,created_at)
+        VALUES(?,?,?,?,?,?,?)""", (name, description, price, stock, file_type, file_id, int(time.time())))
+        return cur.lastrowid
 
-def get_user(uid):
-    uid = str(uid)
-    if uid not in users:
-        users[uid] = {"points":0,"last_daily":0,"streak":0,"last_streak":0,
-            "referred_by":None,"banned":False,"joined":int(time.time()),
-            "purchases":[],"wheel_last":0,"mystery_last":0,"quests":{},
-            "birthday":None,"lang":"ar","first_name":""}
-    u = users[uid]
-    if "joined" not in u: u["joined"] = int(time.time())
-    defaults = {"points":0,"last_daily":0,"streak":0,"last_streak":0,"referred_by":None,
-        "banned":False,"purchases":[],"wheel_last":0,"mystery_last":0,"quests":{},
-        "birthday":None,"lang":"ar","first_name":""}
-    for k,v in defaults.items(): u.setdefault(k,v)
-    return u
+def update_product(product_id, name, description, price, stock, active, file_type, file_id):
+    with connect() as c:
+        cur = c.execute("""UPDATE products SET name=?,description=?,price_points=?,stock=?,active=?,file_type=?,file_id=?
+        WHERE product_id=?""", (name, description, price, stock, active, file_type, file_id, product_id))
+        return cur.rowcount > 0
 
-def get_level(uid):
-    u = get_user(uid); best = config["levels"]["bronze"]
-    for lv in config["levels"].values():
-        if u["points"] >= lv["min"] and lv["min"] >= best["min"]: best = lv
-    return best
+def delete_product(product_id):
+    with connect() as c:
+        cur = c.execute("UPDATE products SET active=0 WHERE product_id=?", (product_id,))
+        return cur.rowcount > 0
 
-def get_offer(amount):
-    return max([o["discount"] for o in config["offers"] if amount >= o["min"]] or [0])
+def change_points(user_id, amount, reason, reference=None):
+    with connect() as c:
+        c.execute("UPDATE users SET points=points+? WHERE user_id=? AND points+?>=0",
+                  (amount, user_id, amount))
+        if c.total_changes == 0:
+            return False
+        c.execute("INSERT INTO ledger(user_id,change_amount,reason,reference,created_at) VALUES(?,?,?,?,?)",
+                  (user_id, amount, reason, reference, int(time.time())))
+        return True
 
-def calc_stars(amount, uid=None):
-    disc = get_offer(amount)
-    if uid: disc += get_level(uid)["discount"]
-    fs = config["flash_sale"]
-    if fs["active"] and time.time() < fs["ends"]: disc += fs["discount"]
-    return max(1, int(amount * config["star_per_point"] * (100-disc) / 100)), disc
+def create_coupon(code, percent, max_uses=-1, expires_at=None):
+    code = str(code).strip().upper()
+    if not code or len(code) > 24 or not code.replace("-", "").isalnum():
+        raise ValueError("كود الخصم غير صالح")
+    if not 1 <= int(percent) <= 90:
+        raise ValueError("نسبة الخصم يجب أن تكون بين 1 و90")
+    if int(max_uses) == 0 or int(max_uses) < -1:
+        raise ValueError("عدد الاستخدامات يجب أن يكون -1 أو رقمًا موجبًا")
+    with connect() as c:
+        c.execute("INSERT INTO coupons(code,discount_percent,max_uses,expires_at,created_at) VALUES(?,?,?,?,?)",
+                  (code, int(percent), int(max_uses), expires_at, int(time.time())))
+    return code
 
-def avg(pid):
-    r = ratings.get(pid, []); return sum(r)/len(r) if r else 0
+def get_coupon(code):
+    with connect() as c:
+        row = c.execute("SELECT * FROM coupons WHERE code=?", (str(code).strip().upper(),)).fetchone()
+        return dict(row) if row else None
 
-def esc(t): return html.escape(str(t))
-def today_utc(): return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-def check_banned(uid): return get_user(uid)["banned"]
+def review_order(user_id, order_id, rating):
+    if int(rating) < 1 or int(rating) > 5:
+        return False
+    with connect() as c:
+        order = c.execute("SELECT product_id FROM orders WHERE order_id=? AND user_id=?", (order_id, user_id)).fetchone()
+        if not order:
+            return False
+        c.execute("INSERT INTO reviews(order_id,user_id,product_id,rating,created_at) VALUES(?,?,?,?,?) "
+                  "ON CONFLICT(order_id) DO UPDATE SET rating=excluded.rating,created_at=excluded.created_at",
+                  (order_id, user_id, order['product_id'], int(rating), int(time.time())))
+        return True
 
-async def safe_edit(msg, text, kb=None, parse_mode=None):
-    try: await msg.edit_text(text, reply_markup=kb, parse_mode=parse_mode)
-    except BadRequest:
-        try: await msg.edit_caption(caption=text, reply_markup=kb, parse_mode=parse_mode)
-        except BadRequest: pass
+def product_rating(product_id):
+    with connect() as c:
+        row = c.execute("SELECT COUNT(*) n, AVG(rating) avg FROM reviews WHERE product_id=?", (product_id,)).fetchone()
+        return int(row['n']), (float(row['avg']) if row['avg'] is not None else None)
 
-def short_name(name, price):
-    txt = f"{name} - {price}"
-    return txt[:64] if len(txt) > 64 else txt
+def purchase_product(user_id, product_id, coupon_code=None):
+    """Atomic purchase: deduct points, decrement stock, write order and ledger."""
+    now = int(time.time())
+    with connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        user = c.execute("SELECT points,banned FROM users WHERE user_id=?", (user_id,)).fetchone()
+        product = c.execute("SELECT * FROM products WHERE product_id=? AND active=1", (product_id,)).fetchone()
+        if not user:
+            return (False, "المستخدم غير مسجل")
+        if user["banned"]:
+            return (False, "الحساب محظور")
+        if not product:
+            return (False, "المنتج غير متاح")
+        if product["stock"] == 0:
+            return (False, "المنتج نفد من المخزون")
+        original_price = int(product["price_points"])
+        coupon = None
+        discount = 0
+        if coupon_code:
+            code = str(coupon_code).strip().upper()
+            coupon = c.execute("SELECT * FROM coupons WHERE code=? AND active=1", (code,)).fetchone()
+            if not coupon:
+                return (False, "كود الخصم غير موجود أو غير نشط")
+            if coupon["expires_at"] and coupon["expires_at"] < now:
+                return (False, "انتهت صلاحية كود الخصم")
+            if coupon["max_uses"] != -1 and coupon["used_count"] >= coupon["max_uses"]:
+                return (False, "انتهت مرات استخدام هذا الكود")
+            if c.execute("SELECT 1 FROM coupon_redemptions WHERE code=? AND user_id=?", (code, user_id)).fetchone():
+                return (False, "استخدمت هذا الكود من قبل")
+            discount = (original_price * int(coupon["discount_percent"])) // 100
+        price = max(1, original_price - discount)
+        discount = original_price - price
+        if user["points"] < price:
+            return (False, "رصيد النقاط غير كافٍ حتى بعد الخصم")
+        cur = c.execute("UPDATE users SET points=points-? WHERE user_id=? AND points>=?",
+                        (price, user_id, price))
+        if cur.rowcount != 1:
+            return (False, "تعذر خصم الرصيد، حاول مرة أخرى")
+        if product["stock"] > 0:
+            cur = c.execute("UPDATE products SET stock=stock-1 WHERE product_id=? AND stock>0",
+                            (product_id,))
+            if cur.rowcount != 1:
+                raise RuntimeError("Stock changed during purchase")
+        cur = c.execute("""INSERT INTO orders(user_id,product_id,product_name,quantity,total_points,status,created_at,coupon_code,discount_points)
+                           VALUES(?,?,?,?,?,?,?,?,?)""",
+                        (user_id, product_id, product["name"], 1, price, "paid", now,
+                         coupon["code"] if coupon else None, discount))
+        order_id = cur.lastrowid
+        if coupon:
+            c.execute("UPDATE coupons SET used_count=used_count+1 WHERE code=?", (coupon["code"],))
+            c.execute("INSERT INTO coupon_redemptions(code,user_id,order_id,created_at) VALUES(?,?,?,?)",
+                      (coupon["code"], user_id, order_id, now))
+        c.execute("INSERT INTO ledger(user_id,change_amount,reason,reference,created_at) VALUES(?,?,?,?,?)",
+                  (user_id, -price, "شراء منتج", f"order:{order_id}", now))
+        balance = c.execute("SELECT points FROM users WHERE user_id=?", (user_id,)).fetchone()["points"]
+        return (True, {"order_id": order_id, "product": dict(product), "balance": balance,
+                       "paid_points": price, "discount_points": discount,
+                       "coupon_code": coupon["code"] if coupon else None})
 
-def main_kb(uid):
-    u = get_user(uid); lvl = get_level(uid)
-    b = [
-        [InlineKeyboardButton(f"💰 نقاطي: {u['points']} ({lvl['name']})", callback_data="my_points", style="success")],
+def create_invoice(user_id, points, stars, payload):
+    with connect() as c:
+        c.execute("INSERT INTO pending_invoices(payload,user_id,points,stars,created_at) VALUES(?,?,?,?,?)",
+                  (payload, user_id, points, stars, int(time.time())))
+
+def validate_invoice(user_id, payload, currency, total_amount):
+    with connect() as c:
+        pending = c.execute("SELECT * FROM pending_invoices WHERE payload=?", (payload,)).fetchone()
+        return bool(pending and pending["user_id"] == user_id
+                    and currency == "XTR" and total_amount == pending["stars"])
+
+def complete_star_payment(user_id, payload, charge_id, currency, total_amount):
+    """Validates pending invoice and atomically credits exactly once."""
+    now = int(time.time())
+    with connect() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if c.execute("SELECT 1 FROM payments WHERE charge_id=?", (charge_id,)).fetchone():
+            return (False, "duplicate")
+        pending = c.execute("SELECT * FROM pending_invoices WHERE payload=?", (payload,)).fetchone()
+        if not pending or pending["user_id"] != user_id:
+            return (False, "invalid_invoice")
+        if currency != "XTR" or total_amount != pending["stars"]:
+            return (False, "invalid_amount")
+        c.execute("INSERT INTO payments VALUES(?,?,?,?,?,?,?)",
+                  (charge_id, user_id, payload, currency, total_amount, pending["points"], now))
+        c.execute("UPDATE users SET points=points+? WHERE user_id=?",
+                  (pending["points"], user_id))
+        c.execute("INSERT INTO ledger(user_id,change_amount,reason,reference,created_at) VALUES(?,?,?,?,?)",
+                  (user_id, pending["points"], "شراء نقاط عبر Telegram Stars", charge_id, now))
+        c.execute("DELETE FROM pending_invoices WHERE payload=?", (payload,))
+        balance = c.execute("SELECT points FROM users WHERE user_id=?", (user_id,)).fetchone()["points"]
+        return (True, balance)
+
+def set_banned(user_id, banned):
+    with connect() as c:
+        return c.execute("UPDATE users SET banned=? WHERE user_id=?", (1 if banned else 0, user_id)).rowcount > 0
+
+def set_setting(key, value):
+    with connect() as c:
+        c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                  (key, str(value)))
+
+def get_setting(key, default=None):
+    with connect() as c:
+        row = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+def daily_report(start_ts, end_ts):
+    with connect() as c:
+        sales = c.execute("""SELECT COUNT(*) count, COALESCE(SUM(total_points),0) points
+                             FROM orders WHERE created_at>=? AND created_at<?""",
+                          (start_ts, end_ts)).fetchone()
+        new_users = c.execute("SELECT COUNT(*) n FROM users WHERE joined_at>=? AND joined_at<?",
+                              (start_ts, end_ts)).fetchone()["n"]
+        top = c.execute("""SELECT product_name,COUNT(*) qty FROM orders
+                           WHERE created_at>=? AND created_at<? GROUP BY product_name
+                           ORDER BY qty DESC LIMIT 5""", (start_ts, end_ts)).fetchall()
+        return {"orders": sales["count"], "points": sales["points"],
+                "new_users": new_users, "top": [dict(x) for x in top]}
+
+def user_orders(user_id, limit=10, offset=0):
+    with connect() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT * FROM orders WHERE user_id=? ORDER BY order_id DESC LIMIT ? OFFSET ?",
+            (user_id, limit, offset)).fetchall()]
+
+def user_order_count(user_id):
+    with connect() as c:
+        return int(c.execute("SELECT COUNT(*) n FROM orders WHERE user_id=?", (user_id,)).fetchone()["n"])
+
+def all_user_ids():
+    with connect() as c:
+        return [r["user_id"] for r in c.execute("SELECT user_id FROM users WHERE banned=0")]
+
+def counts():
+    with connect() as c:
+        return {
+            "users": c.execute("SELECT COUNT(*) n FROM users").fetchone()["n"],
+            "products": c.execute("SELECT COUNT(*) n FROM products WHERE active=1").fetchone()["n"],
+            "orders": c.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"],
+            "points": c.execute("SELECT COALESCE(SUM(points),0) n FROM users").fetchone()["n"]
+        }
+
+def export_sales_csv():
+    import csv, io
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["order_id","user_id","product_id","product_name","quantity","total_points","status","created_at","coupon_code","discount_points"])
+    with connect() as c:
+        for row in c.execute("SELECT * FROM orders ORDER BY order_id DESC"):
+            w.writerow(list(row))
+    return out.getvalue()
+
+
+# اسم مستعار للوحدة الحالية حتى تستخدم بقية الدوال db.function كما كانت.
+import sys
+db = sys.modules[__name__]
+
+import os
+import logging
+import secrets
+import asyncio
+from datetime import datetime, time as dtime, timedelta
+from zoneinfo import ZoneInfo
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Update
+from telegram.constants import ParseMode
+from telegram.error import TelegramError, RetryAfter
+from telegram.ext import (
+    Application, CommandHandler, CallbackQueryHandler, MessageHandler,
+    PreCheckoutQueryHandler, ContextTypes, ConversationHandler, filters
+)
+
+# تحميل الإعدادات اختياريًا من ملف .env بجانب bot.py، دون مكتبات إضافية.
+def load_local_env():
+    env_file = Path(__file__).with_name(".env")
+    if not env_file.exists():
+        return
+    for raw in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+load_local_env()
+
+TOKEN = "8960795505:AAGlSXmmPbRFX09BQxDvuATY4PidrOnnt6g"  # ضع توكن البوت بين علامتي الاقتباس
+ADMIN_ID = 7112513322  # ضع رقم حسابك الرقمي بدل الصفر
+BOT_USERNAME = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
+DB_PATH = os.getenv("DB_PATH", "store_bot.sqlite3")
+REPORT_HOUR = int(os.getenv("REPORT_HOUR", "21"))
+REPORT_MINUTE = int(os.getenv("REPORT_MINUTE", "0"))
+TZ_NAME = os.getenv("TIMEZONE", "Africa/Cairo")
+TZ = ZoneInfo(TZ_NAME)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("store-bot")
+
+ADD_NAME, ADD_DESC, ADD_PRICE, ADD_STOCK, ADD_FILE = range(5)
+EDIT_FIELD, EDIT_VALUE = range(5, 7)
+
+def admin(uid: int) -> bool:
+    return ADMIN_ID != 0 and uid == ADMIN_ID
+
+def user_kb():
+    return InlineKeyboardMarkup([
         [InlineKeyboardButton("🛍️ المتجر", callback_data="shop", style="primary"),
-         InlineKeyboardButton("🎁 هدية", callback_data="daily", style="success")],
-        [InlineKeyboardButton("🎡 عجلة", callback_data="wheel", style="primary"),
-         InlineKeyboardButton("📦 صندوق", callback_data="mystery", style="primary")],
-        [InlineKeyboardButton("🏆 متصدرين", callback_data="leaderboard", style="primary"),
-         InlineKeyboardButton("🎯 مهامي", callback_data="quests", style="primary")],
-        [InlineKeyboardButton("⭐ اشتري نقاط", callback_data="buy_points", style="success"),
-         InlineKeyboardButton("🎁 عروض", callback_data="show_offers", style="primary")],
-        [InlineKeyboardButton("👥 إحالة", callback_data="referral", style="primary"),
-         InlineKeyboardButton("📜 مشترياتي", callback_data="my_purchases", style="primary")],
-        [InlineKeyboardButton("🎟️ يانصيب", callback_data="lottery", style="primary"),
-         InlineKeyboardButton("🎂 عيد ميلادي", callback_data="birthday", style="primary")],
-        [InlineKeyboardButton("📞 دعم", callback_data="support", style="primary"),
-         InlineKeyboardButton("🔍 بحث", callback_data="search", style="primary")],
-    ]
-    if is_admin(uid):
-        b.append([InlineKeyboardButton("🔧 لوحة المدير", callback_data="admin_panel", style="danger")])
-    return InlineKeyboardMarkup(b)
+         InlineKeyboardButton("💰 رصيدي", callback_data="balance", style="success")],
+        [InlineKeyboardButton("⭐ شراء نقاط", callback_data="points", style="primary"),
+         InlineKeyboardButton("📦 مشترياتي", callback_data="orders", style="primary")],
+        [InlineKeyboardButton("ℹ️ المساعدة", callback_data="help_user", style="primary")],
+    ])
 
-BUY_PICK, BUY_AMOUNT, BUY_COUPON, BUY_CONFIRM = 100, 101, 102, 103
-ADD_NAME, ADD_PRICE, ADD_DESC, ADD_CATEGORY, ADD_FILE = 200, 201, 202, 203, 204
-BROADCAST_MSG = 300
-SUPPORT_MSG = 400
-ADMIN_REPLY = 500
-BIRTHDAY_INPUT = 600
-SEARCH_INPUT = 700
-COUPON_NAME, COUPON_DISC, COUPON_USES = 800, 801, 802
-BAN_INPUT, UNBAN_INPUT = 900, 901
+def admin_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ إضافة منتج", callback_data="adm_add", style="success"),
+         InlineKeyboardButton("📝 تعديل منتج", callback_data="adm_edit", style="primary")],
+        [InlineKeyboardButton("📦 المخزون", callback_data="adm_stock"),
+         InlineKeyboardButton("🗑 تعطيل منتج", callback_data="adm_delete", style="danger")],
+        [InlineKeyboardButton("📊 تقرير اليوم", callback_data="adm_report", style="success"),
+         InlineKeyboardButton("📈 إحصائيات", callback_data="adm_stats")],
+        [InlineKeyboardButton("📄 تصدير المبيعات", callback_data="adm_csv")],
+    ])
 
-# ================== المستخدم ==================
-async def start(update, context):
-    uid = update.effective_user.id
-    u = get_user(uid)
+async def ensure_user(update: Update):
+    u = update.effective_user
+    db.upsert_user(u.id, u.first_name or "مستخدم")
+    return db.get_user(u.id)
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    u = await ensure_user(update)
     if u["banned"]:
-        await update.message.reply_text("🚫 انت محظور من استخدام البوت")
+        await update.effective_message.reply_text("🚫 حسابك غير متاح حاليًا.")
         return
-    
-    u["first_name"] = update.effective_user.first_name or "مستخدم"
-    await save_async("users", users)
-    
-    args = context.args
-    if args and args[0].startswith("ref_"):
-        ref_id = args[0][4:]
-        if ref_id != str(uid) and ref_id in users:
-            uu = get_user(uid)
-            if not uu["referred_by"]:
-                uu["referred_by"] = ref_id
-                ru = get_user(ref_id); ru["points"] += config["referral_reward"]
-                uu["points"] += config["referred_bonus"]
-                await save_async("users", users)
-                try: await context.bot.send_message(int(ref_id), f"🎉 حد دخل من لينكك! +{config['referral_reward']}")
-                except: pass
-    u = get_user(uid)
-    txt = (f"👋 أهلاً {esc(u.get('first_name',''))}!\n💰 نقاطك: {u['points']}\n"
-           f"🏅 مستواك: {get_level(uid)['name']}\n🔥 streak: {u['streak']} يوم")
-    await update.message.reply_text(txt, reply_markup=main_kb(uid), parse_mode="HTML")
+    await update.effective_message.reply_text(
+        f"أهلًا {u['first_name']} 👋\nمرحبًا بك في متجرنا.\nرصيدك الحالي: {u['points']} نقطة",
+        reply_markup=user_kb()
+    )
 
-async def admin_cmd(update, context):
-    if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ أنت غير مصرح لك باستخدام هذا الأمر")
-        return
-    await admin_panel_q(update, context, from_cmd=True)
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
+        "الأوامر المتاحة:\n/start - القائمة الرئيسية\n/help - المساعدة\n/coupon CODE - تفعيل كوبون\n/cancel - إلغاء العملية"
+    )
 
-async def back_main_q(update, context):
-    q = update.callback_query; await q.answer()
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
-    u = get_user(q.from_user.id)
-    txt = (f"👋 القائمة الرئيسية\n💰 نقاطك: {u['points']}\n"
-           f"🏅 مستواك: {get_level(q.from_user.id)['name']}\n🔥 streak: {u['streak']}")
-    await safe_edit(q.message, txt, main_kb(q.from_user.id))
+    await update.effective_message.reply_text("تم الإلغاء.", reply_markup=user_kb())
     return ConversationHandler.END
 
-async def my_points_q(update, context):
-    q = update.callback_query; await q.answer()
-    u = get_user(q.from_user.id); lvl = get_level(q.from_user.id)
-    txt = (f"💰 رصيدك: {u['points']}\n🏅 مستواك: {lvl['name']} (خصم {lvl['discount']}%)\n"
-           f"🔥 streak: {u['streak']} يوم")
-    await safe_edit(q.message, txt, main_kb(q.from_user.id))
-
-async def show_offers_q(update, context):
-    q = update.callback_query; await q.answer()
-    txt = "🎁 العروض:\n\n"
-    for o in config["offers"]: txt += f"• {o['min']}+ = خصم {o['discount']}%\n"
-    fs = config["flash_sale"]
-    if fs["active"] and time.time() < fs["ends"]:
-        txt += f"\n⚡ flash sale! خصم {fs['discount']}% إضافي\n"
-    await safe_edit(q.message, txt, main_kb(q.from_user.id))
-
-async def daily_q(update, context):
+async def shop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    if check_banned(q.from_user.id):
-        await q.answer("🚫 انت محظور", show_alert=True); return
     await q.answer()
-    u = get_user(q.from_user.id); now = int(time.time())
-    if now - u["last_daily"] < 86400:
-        left = 86400 - (now - u["last_daily"])
-        await safe_edit(q.message, f"⏳ ارجع بعد {left//3600}س {(left%3600)//60}د", main_kb(q.from_user.id)); return
-    u["streak"] = u["streak"]+1 if (now - u["last_streak"] < 172800 and u["last_streak"]) else 1
-    u["last_streak"] = now; u["last_daily"] = now
-    bonus = config["weekly_bonus"] if u["streak"] % 7 == 0 else 0
-    bonus += config["streak_bonus"] * (u["streak"] // 30)
-    u["points"] += config["daily_gift"] + bonus
-    await save_async("users", users)
-    r = await complete_quest(q.from_user.id, "daily")
-    txt = f"🎁 +{config['daily_gift']}\n🔥 streak: {u['streak']} يوم"
-    if bonus: txt += f"\n🎉 بونص +{bonus}!"
-    if r: txt += f"\n🎯 +{r} مهمة"
-    txt += f"\n💰 رصيدك: {u['points']}"
-    await safe_edit(q.message, txt, main_kb(q.from_user.id))
-
-async def wheel_q(update, context):
-    q = update.callback_query
-    if check_banned(q.from_user.id):
-        await q.answer("🚫 انت محظور", show_alert=True); return
-    await q.answer()
-    u = get_user(q.from_user.id); now = int(time.time())
-    if now - u["wheel_last"] < config["wheel_cooldown"]:
-        left = config["wheel_cooldown"] - (now - u["wheel_last"])
-        await safe_edit(q.message, f"⏳ العجلة بعد {left//3600}س {(left%3600)//60}د", main_kb(q.from_user.id)); return
-    await safe_edit(q.message, "🎡 بتلف...")
-    await asyncio.sleep(1.5)
-    prize = random.choice([5,5,5,10,10,20,30,50,100])
-    u["points"] += prize; u["wheel_last"] = now
-    await save_async("users", users)
-    await safe_edit(q.message, f"🎉 كسبت {prize} نقطة!\n💰 رصيدك: {u['points']}", main_kb(q.from_user.id))
-
-async def mystery_q(update, context):
-    q = update.callback_query
-    if check_banned(q.from_user.id):
-        await q.answer("🚫 انت محظور", show_alert=True); return
-    await q.answer()
-    u = get_user(q.from_user.id); now = int(time.time())
-    if now - u["mystery_last"] < 86400:
-        left = 86400 - (now - u["mystery_last"])
-        await safe_edit(q.message, f"⏳ الصندوق بعد {left//3600}س {(left%3600)//60}د", main_kb(q.from_user.id)); return
-    await safe_edit(q.message, "📦 بيفتح...")
-    await asyncio.sleep(1)
-    r = random.random()*100
-    if r < 70: prize, t = 10, "10 نقاط"
-    elif r < 90: prize, t = 30, "30 نقطة"
-    elif r < 98: prize, t = 100, "100 نقطة!"
-    else: prize, t = 50, "🎁 جاكبوت 50 نقطة!"
-    u["points"] += prize; u["mystery_last"] = now
-    await save_async("users", users)
-    await safe_edit(q.message, f"🎁 كسبت {t}\n💰 رصيدك: {u['points']}", main_kb(q.from_user.id))
-
-async def leaderboard_q(update, context):
-    q = update.callback_query; await q.answer()
-    top = sorted(users.items(), key=lambda x: x[1].get("points",0), reverse=True)[:10]
-    txt = "🏆 أفضل 10:\n\n"; medals = ["🥇","🥈","🥉"]+["▪️"]*7
-    for i,(uid,u) in enumerate(top):
-        name = u.get("first_name") or f"مستخدم {uid[:4]}"
-        txt += f"{medals[i]} {esc(name)} — {u.get('points',0)}\n"
-    await safe_edit(q.message, txt, main_kb(q.from_user.id), parse_mode="HTML")
-
-async def quests_q(update, context):
-    q = update.callback_query; await q.answer()
-    uid = str(q.from_user.id); u = get_user(uid)
-    today_q = u.setdefault("quests", {}).setdefault(today_utc(), {})
-    txt = "🎯 مهام النهاردة:\n\n"
-    for quest in config["daily_quests"]:
-        done = today_q.get(quest["id"], False)
-        txt += f"{'✅' if done else '⬜'} {quest['text']} (+{quest['reward']})\n"
-    await safe_edit(q.message, txt, main_kb(q.from_user.id))
-
-async def complete_quest(uid, qid):
-    uid = str(uid); u = get_user(uid)
-    tq = u.setdefault("quests", {}).setdefault(today_utc(), {})
-    if tq.get(qid): return 0
-    for quest in config["daily_quests"]:
-        if quest["id"] == qid:
-            tq[qid] = True; u["points"] += quest["reward"]
-            await save_async("users", users); return quest["reward"]
-    return 0
-
-async def referral_q(update, context):
-    q = update.callback_query; await q.answer()
-    link = f"https://t.me/{BOT_USERNAME}?start=ref_{q.from_user.id}"
-    txt = (f"👥 لينك الإحالة:\n{link}\n\n"
-           f"🎁 كل صاحب يجي = +{config['referral_reward']} ليك، +{config['referred_bonus']} ليه")
-    await safe_edit(q.message, txt, main_kb(q.from_user.id))
-
-async def my_purchases_q(update, context):
-    q = update.callback_query; await q.answer()
-    uid = str(q.from_user.id)
-    plist = purchases.get(uid, [])
-    if not plist:
-        await safe_edit(q.message, "📜 مفيش مشتريات", main_kb(q.from_user.id)); return
-    txt = "📜 آخر مشترياتك:\n\n"
-    for p in plist[-10:]:
-        d = datetime.fromtimestamp(p["date"]).strftime("%Y-%m-%d")
-        txt += f"• {esc(p['name'])} - {p['price']} ({d})\n"
-    await safe_edit(q.message, txt, main_kb(q.from_user.id), parse_mode="HTML")
-
-async def lottery_q(update, context):
-    q = update.callback_query
-    price = config["lottery_ticket_price"]; uid = str(q.from_user.id)
-    my = lottery["tickets"].get(uid, 0); total = sum(lottery["tickets"].values())
-    txt = (f"🎟️ اليانصيب\n\n💰 سعر التذكرة: {price}\n🎫 تذاكرك: {my}\n"
-           f"👥 إجمالي: {total}\n🏆 الجايزة: {lottery['pool']}")
-    kb = [[InlineKeyboardButton("🎫 اشتري تذكرة", callback_data="lottery_buy", style="success")],
-          [InlineKeyboardButton("🔙 رجوع", callback_data="back_main", style="danger")]]
-    await safe_edit(q.message, txt, InlineKeyboardMarkup(kb))
-
-async def lottery_open_q(update, context):
-    q = update.callback_query
-    if check_banned(q.from_user.id):
-        await q.answer("🚫 انت محظور", show_alert=True); return
-    await q.answer()
-    await lottery_q(update, context)
-
-async def lottery_buy_q(update, context):
-    q = update.callback_query
-    if check_banned(q.from_user.id):
-        await q.answer("🚫 انت محظور", show_alert=True); return
-    uid = str(q.from_user.id); u = get_user(uid); price = config["lottery_ticket_price"]
-    if u["points"] < price:
-        await q.answer("❌ نقاطك مش كافية", show_alert=True); return
-    u["points"] -= price
-    lottery["tickets"][uid] = lottery["tickets"].get(uid, 0) + 1
-    lottery["pool"] += price
-    await save_async("users", users); await save_async("lottery", lottery)
-    await q.answer("✅ اشتريت تذكرة!")
-    await lottery_q(update, context)
-
-async def birthday_q(update, context):
-    q = update.callback_query
-    if check_banned(q.from_user.id):
-        await q.answer("🚫 انت محظور", show_alert=True); return ConversationHandler.END
-    await q.answer()
-    u = get_user(q.from_user.id)
-    if u["birthday"]:
-        await safe_edit(q.message, f"🎂 عيد ميلادك: {u['birthday']}", main_kb(q.from_user.id))
-        return ConversationHandler.END
-    await q.message.reply_text("🎂 اكتب تاريخ ميلادك (مثال: 15-08)")
-    return BIRTHDAY_INPUT
-
-async def birthday_recv(update, context):
-    try:
-        d, m = update.message.text.strip().split("-")
-        if not (1 <= int(d) <= 31 and 1 <= int(m) <= 12): raise ValueError
-        u = get_user(update.effective_user.id)
-        u["birthday"] = f"{int(d):02d}-{int(m):02d}"
-        await save_async("users", users)
-        await update.message.reply_text("✅ اتسجل! هتاخد هدية يوم عيد ميلادك 🎁", reply_markup=main_kb(update.effective_user.id))
-    except:
-        await update.message.reply_text("⚠️ الصيغة: يوم-شهر"); return BIRTHDAY_INPUT
-    return ConversationHandler.END
-
-async def search_start(update, context):
-    q = update.callback_query; await q.answer()
-    await q.message.reply_text("🔍 اكتب اسم المنتج:")
-    return SEARCH_INPUT
-
-async def search_recv(update, context):
-    term = update.message.text.strip().lower()
-    results = [(pid,p) for pid,p in products.items() if term in p["name"].lower()]
-    if not results:
-        await update.message.reply_text("❌ مفيش نتايج", reply_markup=main_kb(update.effective_user.id))
-        return ConversationHandler.END
-    kb = [[InlineKeyboardButton(short_name(p['name'], p['points_price']), callback_data=f"view_{pid}", style="primary")] for pid,p in results]
-    await update.message.reply_text("نتايج:", reply_markup=InlineKeyboardMarkup(kb))
-    return ConversationHandler.END
-
-# ================== المتجر ==================
-async def shop_q(update, context):
-    q = update.callback_query; await q.answer()
+    u = db.get_user(q.from_user.id)
+    if not u or u["banned"]:
+        await q.message.reply_text("الحساب غير متاح.")
+        return
+    products = db.list_products()
     if not products:
-        await safe_edit(q.message, "⚠️ المتجر فاضي", main_kb(q.from_user.id)); return
-    kb = [[InlineKeyboardButton(short_name(p['name'], p['points_price']), callback_data=f"view_{pid}", style="primary")] for pid,p in products.items()]
-    kb.append([InlineKeyboardButton("🔙 رجوع", callback_data="back_main", style="danger")])
-    await safe_edit(q.message, "🛍️ اختر:", InlineKeyboardMarkup(kb))
+        await q.message.edit_text("المتجر فارغ حاليًا.", reply_markup=user_kb())
+        return
+    rows = []
+    for p in products:
+        stock = "غير محدود" if p["stock"] < 0 else str(p["stock"])
+        rows.append([InlineKeyboardButton(
+            f"{p['name'][:32]} — {p['price_points']} نقطة | المتاح: {stock}",
+            callback_data=f"product:{p['product_id']}"
+        )])
+    rows.append([InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")])
+    await q.message.edit_text("🛍️ اختر منتجًا:", reply_markup=InlineKeyboardMarkup(rows))
 
-async def view_q(update, context):
-    q = update.callback_query; await q.answer()
-    pid = q.data[5:]
-    if pid not in products: return
-    p = products[pid]; a = avg(pid)
-    stars = "★"*int(round(a)) + "☆"*(5-int(round(a)))
-    txt = f"<b>{esc(p['name'])}</b>\n{esc(p['desc'])}\n\n💰 {p['points_price']} نقطة\n⭐ {stars} ({a:.1f}/5)"
-    kb = [[InlineKeyboardButton(f"✅ اشتري بـ {p['points_price']}", callback_data=f"buy_{pid}", style="success")],
-          [InlineKeyboardButton("⭐ قيّم", callback_data=f"rate_menu_{pid}", style="primary")],
-          [InlineKeyboardButton("🔙 رجوع", callback_data="shop", style="danger")]]
-    
+async def product_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
     try:
-        if p.get("photo"):
-            sent_msg = await q.message.reply_photo(p["photo"], caption=txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        pid = int(q.data.split(":")[1])
+    except (ValueError, IndexError):
+        return
+    p = db.get_product(pid)
+    if not p or not p["active"] or p["stock"] == 0:
+        await q.message.edit_text("هذا المنتج غير متاح حاليًا.", reply_markup=user_kb())
+        return
+    stock = "غير محدود" if p["stock"] < 0 else str(p["stock"])
+    rating_count, rating_avg = db.product_rating(pid)
+    rating_text = f"\nالتقييم: ⭐ {rating_avg:.1f}/5 ({rating_count})" if rating_avg is not None else "\nالتقييم: لا توجد تقييمات بعد"
+    text = (f"<b>{escape_html(p['name'])}</b>\n{escape_html(p['description'])}\n\n"
+            f"السعر: <b>{p['price_points']} نقطة</b>\nالمخزون: {stock}{rating_text}\n\n"
+            f"لتفعيل كوبون استخدم: /coupon CODE")
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ شراء بالنقاط", callback_data=f"buy:{pid}", style="success")],
+        [InlineKeyboardButton("⬅️ رجوع للمتجر", callback_data="shop", style="primary")]
+    ])
+    await q.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
+
+def escape_html(value):
+    import html
+    return html.escape(str(value))
+
+async def perform_purchase(q, context, pid):
+    coupon_code = context.user_data.get("coupon_code")
+    ok, result = db.purchase_product(q.from_user.id, pid, coupon_code=coupon_code)
+    if not ok:
+        await q.message.reply_text(f"❌ {result}")
+        return
+    product = result["product"]
+    context.user_data.pop("coupon_code", None)
+    discount_line = f"\n🎟️ خصم الكوبون: {result['discount_points']} نقطة" if result["discount_points"] else ""
+    rate_kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"⭐ {n}", callback_data=f"rate:{result['order_id']}:{n}", style="success" if n >= 4 else "primary") for n in range(1, 6)]])
+    await q.message.reply_text(
+        f"✅ تم تأكيد الطلب رقم #{result['order_id']}.\n"
+        f"المنتج: {escape_html(product['name'])}\nالمبلغ المدفوع: {result['paid_points']} نقطة{discount_line}\n"
+        f"رصيدك المتبقي: {result['balance']} نقطة\n\nقيّم المنتج:",
+        parse_mode=ParseMode.HTML, reply_markup=rate_kb
+    )
+    try:
+        if product["file_type"] == "document" and product["file_id"]:
+            await context.bot.send_document(q.from_user.id, product["file_id"], caption=f"📦 طلبك #{result['order_id']}")
+        elif product["file_type"] == "photo" and product["file_id"]:
+            await context.bot.send_photo(q.from_user.id, product["file_id"], caption=f"📦 طلبك #{result['order_id']}")
+        elif product["file_type"] == "video" and product["file_id"]:
+            await context.bot.send_video(q.from_user.id, product["file_id"], caption=f"📦 طلبك #{result['order_id']}")
         else:
-            sent_msg = await q.message.reply_text(txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
-        try: await q.message.delete()
-        except BadRequest: pass
-    except Exception as e:
-        logger.error(f"view_q error: {e}")
+            await context.bot.send_message(q.from_user.id, "📩 تم تسجيل الطلب. لا يوجد ملف مرفق لهذا المنتج؛ تواصل مع الدعم.")
+    except TelegramError:
+        log.exception("Delivery failed for order %s", result["order_id"])
+        if ADMIN_ID:
+            await context.bot.send_message(ADMIN_ID, f"⚠️ فشل تسليم الطلب #{result['order_id']} للمستخدم {q.from_user.id}. راجع الطلب يدويًا.")
+        await context.bot.send_message(q.from_user.id, "⚠️ تم تسجيل طلبك، لكن تعذر إرسال الملف تلقائيًا. تم إبلاغ الإدارة.")
 
-async def buy_tool_q(update, context):
+async def buy_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    pid = q.data[4:]
-    if pid not in products or pid == "points":
-        await q.answer(); return
-    u = get_user(q.from_user.id); p = products[pid]
-    if u["banned"]:
-        await q.answer("🚫 انت محظور", show_alert=True); return
-    if u["points"] < p["points_price"]:
-        await q.answer(f"❌ مش كافية! معاك {u['points']}", show_alert=True); return
     await q.answer()
-    u["points"] -= p["points_price"]
-    await save_async("users", users)
-    uid = str(q.from_user.id)
-    purchases.setdefault(uid, []).append({"pid":pid,"name":p["name"],"price":p["points_price"],"date":int(time.time())})
-    await save_async("purchases", purchases)
-    r = await complete_quest(q.from_user.id, "buy")
-    txt = f"✅ اشتريت {p['name']}!\n💰 رصيدك: {u['points']}" + (f"\n🎯 +{r} مهمة" if r else "")
-    await safe_edit(q.message, txt, main_kb(q.from_user.id))
-    if p.get("file"):
-        await q.message.reply_document(p["file"], caption=f"📦 {p['name']}")
-    elif p.get("photo"):
-        await q.message.reply_photo(p["photo"], caption=f"📦 {p['name']}")
-
-async def rate_menu_q(update, context):
-    q = update.callback_query; await q.answer()
-    pid = q.data[10:]
-    kb = [[InlineKeyboardButton(f"{i}★", callback_data=f"rate_{pid}_{i}", style="primary") for i in range(1,6)],
-          [InlineKeyboardButton("🔙 رجوع", callback_data=f"view_{pid}", style="danger")]]
-    await safe_edit(q.message, "قيّم:", InlineKeyboardMarkup(kb))
-
-async def rate_q(update, context):
-    q = update.callback_query
-    parts = q.data.split("_")
-    if len(parts) != 3:
-        await q.answer(); return
-    _, pid, s = parts
-    if pid not in products:
-        await q.answer(); return
-    try: score = int(s)
-    except:
-        await q.answer(); return
-    voters = ratings.setdefault(f"__v_{pid}", [])
-    if q.from_user.id in voters:
-        await q.answer("⚠️ قيّمت قبل كده!", show_alert=True); return
-    await q.answer()
-    voters.append(q.from_user.id)
-    ratings.setdefault(pid, []).append(score)
-    await save_async("ratings", ratings)
-    r = await complete_quest(q.from_user.id, "rate")
-    txt = f"⭐ شكراً! {score} نجوم" + (f"\n🎯 +{r} مهمة" if r else "")
-    await safe_edit(q.message, txt, main_kb(q.from_user.id))
-
-# ================== شراء نقاط ==================
-async def buy_points_start(update, context):
-    q = update.callback_query
-    if check_banned(q.from_user.id):
-        await q.answer("🚫 انت محظور", show_alert=True); return ConversationHandler.END
-    await q.answer()
-    txt = "⭐ اشتري نقاط\n\n📦 باقات جاهزة:\n"
-    for b in config["bundles"]: txt += f"• {b['points']} نقطة = {b['stars']} ⭐\n"
-    kb = [[InlineKeyboardButton(f"{b['points']} نقطة - {b['stars']}⭐", callback_data=f"bundle_{i}", style="success")] for i,b in enumerate(config["bundles"])]
-    kb.append([InlineKeyboardButton("✍️ مبلغ مخصص", callback_data="custom_amount", style="primary")])
-    kb.append([InlineKeyboardButton("🔙 رجوع", callback_data="back_main", style="danger")])
-    await safe_edit(q.message, txt, InlineKeyboardMarkup(kb))
-    return BUY_PICK
-
-async def bundle_selected(update, context):
-    q = update.callback_query; await q.answer()
     try:
-        idx = int(q.data.split("_")[1])
-        b = config["bundles"][idx]
-        context.user_data["buy_amount"] = b["points"]
-        context.user_data["buy_stars"] = b["stars"]
-    except:
-        await buy_points_start(update, context)
-        return BUY_PICK
+        pid = int(q.data.split(":")[1])
+    except (ValueError, IndexError):
+        return
+    await perform_purchase(q, context, pid)
 
-    await safe_edit(q.message,
-        f"📦 {b['points']} نقطة\n⭐ السعر: {b['stars']}\n\n"
-        f"اكتب كوبون خصم أو دوس تخطي",
-        InlineKeyboardMarkup([[InlineKeyboardButton("⏭️ تخطي", callback_data="skip_coupon", style="danger")]]))
-    return BUY_COUPON
-
-async def custom_amount_q(update, context):
-    q = update.callback_query; await q.answer()
-    await safe_edit(q.message, "✍️ اكتب عدد النقاط:")
-    return BUY_AMOUNT
-
-async def buy_amount_recv(update, context):
+async def reorder_product(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
     try:
-        amount = int(update.message.text.strip())
-        if amount <= 0 or amount > 100000: raise ValueError
-    except:
-        await update.message.reply_text("⚠️ اكتب رقم 1-100000"); return BUY_AMOUNT
-    context.user_data["buy_amount"] = amount
-    stars, disc = calc_stars(amount, update.effective_user.id)
-    context.user_data["buy_stars"] = stars
-    await update.message.reply_text(
-        f"🧾 {amount} نقطة\n🎁 خصم: {disc}%\n⭐ السعر: {stars}\n\nاكتب كوبون أو دوس تخطي",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⏭️ تخطي", callback_data="skip_coupon", style="danger")]]))
-    return BUY_COUPON
+        pid = int(q.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        return
+    await perform_purchase(q, context, pid)
 
-async def coupon_recv(update, context):
-    code = update.message.text.strip().upper()
-    amount = context.user_data.get("buy_amount")
-    base_stars = context.user_data.get("buy_stars")
-    if not amount or not base_stars:
-        await update.message.reply_text("⚠️ انتهت الجلسة. ابدأ من الأول.", reply_markup=main_kb(update.effective_user.id))
-        return ConversationHandler.END
+async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    u = db.get_user(q.from_user.id)
+    await q.message.edit_text(f"💰 رصيدك: {u['points']} نقطة", reply_markup=user_kb())
 
-    if code in coupons and coupons[code]["used"] < coupons[code]["uses"]:
-        disc = coupons[code]["discount"]
-        context.user_data["coupon"] = code
-        stars = int(base_stars * (100-disc) / 100)
-        context.user_data["buy_stars"] = max(1, stars)
-        await update.message.reply_text(f"✅ كوبون {disc}%!\n⭐ السعر الجديد: {stars}")
+async def show_orders_page(q, user_id, page=0):
+    page = max(0, int(page))
+    total = db.user_order_count(user_id)
+    pages = max(1, (total + 9) // 10)
+    page = min(page, pages - 1)
+    items = db.user_orders(user_id, limit=10, offset=page * 10)
+    if not items:
+        text = "📦 لا توجد طلبات حتى الآن."
     else:
-        await update.message.reply_text("❌ كوبون غلط")
-    
-    amount = context.user_data["buy_amount"]; stars = context.user_data["buy_stars"]
-    kb = [[InlineKeyboardButton(f"✅ ادفع {stars}⭐", callback_data="confirm_buy", style="success")],
-          [InlineKeyboardButton("❌ إلغاء", callback_data="cancel_buy", style="danger")]]
-    await update.message.reply_text(f"🧾 {amount} نقطة\n⭐ السعر النهائي: {stars}",
-        reply_markup=InlineKeyboardMarkup(kb))
-    return BUY_CONFIRM
+        lines = []
+        for x in items:
+            date_text = datetime.fromtimestamp(x['created_at'], TZ).strftime('%Y-%m-%d %H:%M')
+            coupon_text = f" | كوبون: {escape_html(x['coupon_code'])}" if x.get('coupon_code') else ""
+            lines.append(f"🧾 <b>#{x['order_id']}</b> — {escape_html(x['product_name'])}\n"
+                         f"💰 {x['total_points']} نقطة{coupon_text}\n📅 {date_text}\n📌 الحالة: {'مكتمل' if x['status'] == 'paid' else escape_html(x['status'])}")
+        text = f"📦 <b>سجل طلباتك</b> — صفحة {page + 1}/{pages}\n\n" + "\n\n".join(lines)
+    rows = []
+    for item in items:
+        rows.append([InlineKeyboardButton(f"🔁 إعادة شراء #{item['order_id']}", callback_data=f"reorder:{item['product_id']}", style="success")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ السابق", callback_data=f"orders_page:{page-1}", style="primary"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"orders_page:{page+1}", style="primary"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("🏠 الرئيسية", callback_data="home", style="primary")])
+    await q.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows))
 
-async def skip_coupon_q(update, context):
-    q = update.callback_query; await q.answer()
-    amount = context.user_data.get("buy_amount"); stars = context.user_data.get("buy_stars")
-    if not amount:
-        await safe_edit(q.message, "⚠️ ابدأ من الأول", main_kb(q.from_user.id))
-        return ConversationHandler.END
-    kb = [[InlineKeyboardButton(f"✅ ادفع {stars}⭐", callback_data="confirm_buy", style="success")],
-          [InlineKeyboardButton("❌ إلغاء", callback_data="cancel_buy", style="danger")]]
-    await safe_edit(q.message, f"🧾 {amount} نقطة\n⭐ السعر النهائي: {stars}", InlineKeyboardMarkup(kb))
-    return BUY_CONFIRM
+async def orders(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    await show_orders_page(q, q.from_user.id, 0)
 
-async def confirm_buy_q(update, context):
-    q = update.callback_query; await q.answer()
-    amount = context.user_data.get("buy_amount"); stars = context.user_data.get("buy_stars")
-    if not amount:
-        await safe_edit(q.message, "⚠️ ابدأ من الأول", main_kb(q.from_user.id))
-        return ConversationHandler.END
-    coupon_code = context.user_data.get("coupon", "")
-    payload = f"pts_{q.from_user.id}_{amount}_{coupon_code}"
-    await q.message.reply_invoice(title=f"{amount} نقطة", description=f"شراء {amount} نقطة",
-        payload=payload, provider_token="", currency="XTR",
-        prices=[LabeledPrice(f"{amount} نقطة", stars)])
-    context.user_data.clear()
-    return ConversationHandler.END
-
-async def cancel_buy_q(update, context):
-    q = update.callback_query; await q.answer()
-    context.user_data.clear()
-    await safe_edit(q.message, "❌ اتلغى", main_kb(q.from_user.id))
-    return ConversationHandler.END
-
-async def precheckout(update, context):
-    pcq = update.pre_checkout_query
-    if check_banned(pcq.from_user.id):
-        await pcq.answer(ok=False, error_message="🚫 أنت محظور من الدفع.")
-        return
-    await pcq.answer(ok=True)
-
-async def success_pay(update, context):
-    pay = update.message.successful_payment
-    uid = update.effective_user.id
-    
-    if check_banned(uid):
-        await update.message.reply_text("⚠️ تم الدفع ولكن حسابك محظور. يرجى التواصل مع الدعم.")
-        return
-        
-    charge_id = pay.telegram_payment_charge_id
-    if charge_id in payments:
-        return
-
+async def orders_page(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
     try:
-        parts = pay.invoice_payload.split("_", 3)
-        if parts[0] != "pts": return
-        amount = int(parts[2])
-        coupon_code = parts[3] if len(parts) > 3 else ""
-    except: return
-    
-    payments[charge_id] = True
-    if len(payments) > 1000:
-        keys = list(payments.keys())
-        for k in keys[:500]: del payments[k]
-    await save_async("payments", payments)
-    
-    if coupon_code and coupon_code in coupons:
-        coupons[coupon_code]["used"] += 1
-        await save_async("coupons", coupons)
-        
-    u = get_user(uid); u["points"] += amount; await save_async("users", users)
-    await update.message.reply_text(f"✅ +{amount} نقطة!\n💰 رصيدك: {u['points']}", reply_markup=main_kb(uid))
+        page = int(q.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        page = 0
+    await show_orders_page(q, q.from_user.id, page)
 
-# ================== دعم ==================
-async def support_start(update, context):
-    q = update.callback_query; await q.answer()
-    await safe_edit(q.message, "📞 اكتب رسالتك للدعم (نص، صورة، فيديو، أو ملف):")
-    return SUPPORT_MSG
+async def points_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("100 نقطة — 90 ⭐", callback_data="stars:100:90")],
+        [InlineKeyboardButton("500 نقطة — 400 ⭐", callback_data="stars:500:400")],
+        [InlineKeyboardButton("1000 نقطة — 700 ⭐", callback_data="stars:1000:700")],
+        [InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")]
+    ])
+    await q.message.edit_text("⭐ اختر باقة النقاط للدفع عبر Telegram Stars:", reply_markup=kb)
 
-async def support_recv(update, context):
-    uid = update.effective_user.id
-    tid = uuid.uuid4().hex[:6].upper()
-    msg = update.message
-    text = msg.text or msg.caption or "📸 مرفق"
-    
-    tickets[tid] = {"uid": uid, "msg": text, "date": int(time.time()), "replied": False}
-    await save_async("tickets", tickets)
-    
-    await update.message.reply_text("✅ وصلت! هنرد عليك قريب", reply_markup=main_kb(uid))
+async def stars_invoice(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
     try:
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("💬 رد", callback_data=f"reply_ticket_{tid}", style="primary")]])
-        caption = f"📩 تذكرة #{tid}\nمن: {uid}\n\n{text}"
-        if msg.photo:
-            await context.bot.send_photo(ADMIN_ID, msg.photo[-1].file_id, caption=caption, reply_markup=kb)
-        elif msg.video:
-            await context.bot.send_video(ADMIN_ID, msg.video.file_id, caption=caption, reply_markup=kb)
-        elif msg.document:
-            await context.bot.send_document(ADMIN_ID, msg.document.file_id, caption=caption, reply_markup=kb)
+        _, pts_s, stars_s = q.data.split(":")
+        points, stars = int(pts_s), int(stars_s)
+        if points <= 0 or stars <= 0:
+            raise ValueError
+    except ValueError:
+        await q.message.reply_text("تعذر إنشاء الفاتورة.")
+        return
+    payload = f"pts:{q.from_user.id}:{points}:{secrets.token_urlsafe(8)}"
+    db.create_invoice(q.from_user.id, points, stars, payload)
+    await context.bot.send_invoice(
+        chat_id=q.from_user.id,
+        title=f"{points} نقطة",
+        description=f"إضافة {points} نقطة إلى رصيدك",
+        payload=payload,
+        currency="XTR",
+        prices=[LabeledPrice(label=f"{points} نقطة", amount=stars)]
+    )
+
+async def precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.pre_checkout_query
+    u = db.get_user(q.from_user.id)
+    if not u or u["banned"]:
+        await q.answer(ok=False, error_message="الحساب غير متاح للدفع.")
+        return
+    if not db.validate_invoice(q.from_user.id, q.invoice_payload, q.currency, q.total_amount):
+        await q.answer(ok=False, error_message="الفاتورة غير صالحة أو انتهت صلاحيتها.")
+        return
+    await q.answer(ok=True)
+
+async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    pay = update.effective_message.successful_payment
+    ok, result = db.complete_star_payment(
+        update.effective_user.id, pay.invoice_payload,
+        pay.telegram_payment_charge_id, pay.currency, pay.total_amount
+    )
+    if not ok:
+        if result == "duplicate":
+            return
+        log.error("Rejected payment user=%s payload=%s reason=%s",
+                  update.effective_user.id, pay.invoice_payload, result)
+        await update.effective_message.reply_text(
+            "⚠️ لم نتمكن من اعتماد عملية الدفع تلقائيًا. احتفظ بإيصال الدفع وتواصل مع الدعم."
+        )
+        await context.bot.send_message(ADMIN_ID, f"⚠️ تعذر اعتماد دفع للمستخدم {update.effective_user.id}: {result}")
+        return
+    await update.effective_message.reply_text(
+        f"✅ تم الدفع بنجاح!\nأضيف إلى رصيدك {db.get_user(update.effective_user.id)['points']} نقطة إجمالًا."
+    )
+
+
+async def coupon_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.effective_message.reply_text("استخدم: /coupon CODE\nمثال: /coupon SAVE10")
+        return
+    code = " ".join(context.args).strip().upper()
+    coupon = db.get_coupon(code)
+    if not coupon or not coupon["active"]:
+        await update.effective_message.reply_text("❌ كود الخصم غير صحيح أو غير نشط.")
+        return
+    if coupon["expires_at"] and coupon["expires_at"] < int(time.time()):
+        await update.effective_message.reply_text("⌛ انتهت صلاحية الكوبون.")
+        return
+    if coupon["max_uses"] != -1 and coupon["used_count"] >= coupon["max_uses"]:
+        await update.effective_message.reply_text("❌ انتهت مرات استخدام الكوبون.")
+        return
+    with db.connect() as c:
+        used = c.execute("SELECT 1 FROM coupon_redemptions WHERE code=? AND user_id=?", (code, update.effective_user.id)).fetchone()
+    if used:
+        await update.effective_message.reply_text("استخدمت هذا الكوبون من قبل.")
+        return
+    context.user_data["coupon_code"] = code
+    await update.effective_message.reply_text(f"🎟️ تم تفعيل {code} بخصم {coupon['discount_percent']}%. سيُطبّق على عملية الشراء التالية فقط.")
+
+async def create_coupon_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not admin(update.effective_user.id):
+        await update.effective_message.reply_text("غير مصرح.")
+        return
+    if len(context.args) != 3:
+        await update.effective_message.reply_text("صيغة إنشاء كوبون: /newcoupon CODE PERCENT USES\nاستخدم -1 لعدد غير محدود.")
+        return
+    code, percent_s, uses_s = context.args
+    try:
+        code = db.create_coupon(code, int(percent_s), int(uses_s))
+    except (ValueError, sqlite3.IntegrityError) as exc:
+        await update.effective_message.reply_text(f"تعذر إنشاء الكوبون: {exc}")
+        return
+    await update.effective_message.reply_text(f"✅ تم إنشاء {code} بخصم {percent_s}% وعدد استخدامات {uses_s}.")
+
+async def rate_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    try:
+        _, order_s, rating_s = q.data.split(":")
+        order_id, rating = int(order_s), int(rating_s)
+    except (ValueError, IndexError):
+        await q.answer("طلب غير صالح.", show_alert=True)
+        return
+    if not db.review_order(q.from_user.id, order_id, rating):
+        await q.answer("لا يمكن تقييم هذا الطلب.", show_alert=True)
+        return
+    await q.answer("شكرًا لتقييمك!")
+    try:
+        await q.message.edit_reply_markup(reply_markup=None)
+    except TelegramError:
+        pass
+    await q.message.reply_text(f"تم تسجيل تقييمك: {'⭐' * rating}")
+
+async def notify_new_product(context: ContextTypes.DEFAULT_TYPE, product_id: int):
+    product = db.get_product(product_id)
+    if not product:
+        return
+    text = (f"🆕 <b>منتج جديد في المتجر!</b>\n\n<b>{escape_html(product['name'])}</b>\n"
+            f"{escape_html(product['description'])}\n\n💰 السعر: {product['price_points']} نقطة")
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("🛍️ مشاهدة المنتج", callback_data=f"product:{product_id}", style="success")]])
+    for uid in db.all_user_ids():
+        try:
+            await context.bot.send_message(uid, text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            await asyncio.sleep(0.04)
+        except RetryAfter as exc:
+            await asyncio.sleep(float(exc.retry_after))
+        except TelegramError:
+            log.info("Could not notify user %s about product %s", uid, product_id)
+
+async def user_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    await q.message.edit_text(
+        "للمساعدة في الطلبات أو مشكلة التسليم، تواصل مع مدير المتجر من خلال بيانات الدعم التي يوفرها المتجر.",
+        reply_markup=user_kb()
+    )
+
+async def home_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    u = db.get_user(q.from_user.id)
+    if not u or u["banned"]:
+        await q.message.edit_text("الحساب غير متاح.")
+        return
+    await q.message.edit_text(
+        f"أهلًا بعودتك 👋\\nرصيدك الحالي: {u['points']} نقطة",
+        reply_markup=user_kb()
+    )
+
+async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not admin(update.effective_user.id):
+        if update.callback_query:
+            await update.callback_query.answer("غير مصرح.", show_alert=True)
         else:
-            await context.bot.send_message(ADMIN_ID, caption, reply_markup=kb)
-    except: pass
-    return ConversationHandler.END
-
-# ================== الأدمن ==================
-async def admin_panel_q(update, context, from_cmd=False, skip_answer=False):
-    q = update.callback_query
-    if not from_cmd and not skip_answer: await q.answer()
-    if not is_admin(update.effective_user.id): return
-    kb = [
-        [InlineKeyboardButton("🛒 إضافة منتج", callback_data="add_product", style="success"),
-         InlineKeyboardButton("❌ حذف", callback_data="del_product", style="danger")],
-        [InlineKeyboardButton("📢 بث", callback_data="broadcast", style="primary"),
-         InlineKeyboardButton("🎟️ كوبون", callback_data="add_coupon", style="primary")],
-        [InlineKeyboardButton("⚡ flash sale", callback_data="flash_sale", style="primary"),
-         InlineKeyboardButton("🎰 سحب اليانصيب", callback_data="draw_lottery", style="primary")],
-        [InlineKeyboardButton("📊 إحصائيات", callback_data="stats", style="primary"),
-         InlineKeyboardButton("📥 تصدير CSV", callback_data="export_csv", style="primary")],
-        [InlineKeyboardButton("📩 التذاكر", callback_data="tickets_list", style="primary"),
-         InlineKeyboardButton("🚫 حظر", callback_data="ban_user", style="danger"),
-         InlineKeyboardButton("✅ فك حظر", callback_data="unban_user", style="success")],
-        [InlineKeyboardButton("📋 المنتجات", callback_data="list_products", style="primary")],
-        [InlineKeyboardButton("🔙 رجوع", callback_data="back_main", style="danger")],
-    ]
-    txt = (f"🔧 لوحة المدير\n👥 مستخدمين: {len(users)}\n"
-           f"💰 سعر النقطة: {config['star_per_point']}⭐\n🎁 هدية: {config['daily_gift']}")
-    if from_cmd:
-        await update.message.reply_text(txt, reply_markup=InlineKeyboardMarkup(kb))
+            await update.effective_message.reply_text("غير مصرح.")
+        return
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.message.edit_text("🔧 لوحة المدير", reply_markup=admin_kb())
     else:
-        await safe_edit(q.message, txt, InlineKeyboardMarkup(kb))
+        await update.effective_message.reply_text("🔧 لوحة المدير", reply_markup=admin_kb())
 
-async def admin_panel_open_q(update, context):
-    await admin_panel_q(update, context, from_cmd=False)
-
-async def add_start(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    context.user_data.clear()
-    await q.message.reply_text("🖊️ اسم المنتج:")
+async def add_product_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not admin(q.from_user.id):
+        await q.answer("غير مصرح.", show_alert=True)
+        return ConversationHandler.END
+    await q.answer()
+    context.user_data["new_product"] = {}
+    await q.message.reply_text("اكتب اسم المنتج:")
     return ADD_NAME
 
-async def add_name(update, context):
-    context.user_data["n"] = update.message.text.strip()
-    await update.message.reply_text("💰 السعر (نقاط):"); return ADD_PRICE
+async def add_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    name = update.message.text.strip()
+    if not name or len(name) > 80:
+        await update.message.reply_text("الاسم مطلوب وبحد أقصى 80 حرفًا.")
+        return ADD_NAME
+    context.user_data["new_product"]["name"] = name
+    await update.message.reply_text("اكتب وصف المنتج:")
+    return ADD_DESC
 
-async def add_price(update, context):
+async def add_desc(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data["new_product"]["description"] = update.message.text.strip()[:700]
+    await update.message.reply_text("اكتب السعر بالنقاط (رقم موجب):")
+    return ADD_PRICE
+
+async def add_price(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
-        pr = int(update.message.text.strip())
-        if pr <= 0: raise ValueError
-        context.user_data["pr"] = pr
-    except:
-        await update.message.reply_text("⚠️ رقم موجب"); return ADD_PRICE
-    await update.message.reply_text("📝 الوصف:"); return ADD_DESC
+        price = int(update.message.text.strip())
+        if price <= 0: raise ValueError
+    except ValueError:
+        await update.message.reply_text("أدخل رقمًا صحيحًا أكبر من صفر.")
+        return ADD_PRICE
+    context.user_data["new_product"]["price"] = price
+    await update.message.reply_text("اكتب الكمية. استخدم -1 لكمية غير محدودة:")
+    return ADD_STOCK
 
-async def add_desc(update, context):
-    context.user_data["d"] = update.message.text.strip()
-    await update.message.reply_text("🏷️ التصنيف (أو skip):"); return ADD_CATEGORY
-
-async def add_category(update, context):
-    txt = update.message.text.strip()
-    context.user_data["cat"] = None if txt.lower() == "skip" else txt
-    await update.message.reply_text("📎 ابعت ملف (document)، صورة، فيديو، أو skip:"); return ADD_FILE
-
-async def add_file(update, context):
-    photo = update.message.photo[-1].file_id if update.message.photo else None
-    doc = update.message.document.file_id if update.message.document else None
-    video = update.message.video.file_id if update.message.video else None
-    txt = (update.message.text or "").strip().lower()
-    if not photo and not doc and not video and txt != "skip":
-        await update.message.reply_text("⚠️ ملف، صورة، فيديو، أو skip"); return ADD_FILE
-    pid = str(max([int(k) for k in products] + [0]) + 1)
-    products[pid] = {"name": context.user_data["n"], "points_price": context.user_data["pr"],
-        "desc": context.user_data["d"], "photo": photo, "file": doc, "video": video, "category": context.user_data.get("cat")}
-    await save_async("products", products)
-    await update.message.reply_text(f"✅ ID: {pid}")
-    context.user_data.clear(); return ConversationHandler.END
-
-async def del_start(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    if not products:
-        await safe_edit(q.message, "⚠️ فاضي"); return
-    kb = [[InlineKeyboardButton(short_name(p['name'], '❌'), callback_data=f"del_{pid}", style="danger")] for pid,p in products.items()]
-    kb.append([InlineKeyboardButton("🔙 رجوع", callback_data="admin_panel", style="danger")])
-    await safe_edit(q.message, "اختر:", InlineKeyboardMarkup(kb))
-
-async def del_confirm(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    pid = q.data[4:]
-    if pid in products:
-        del products[pid]
-        await save_async("products", products)
-    await safe_edit(q.message, "✅ اتحذف", InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="admin_panel", style="danger")]]))
-
-async def list_q(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    if not products:
-        await safe_edit(q.message, "فاضي", InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="admin_panel", style="danger")]])); return
-    txt = "📋 المنتجات:\n" + "\n".join(f"• {p['name']} — {p['points_price']}" for p in products.values())
-    await safe_edit(q.message, txt, InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="admin_panel", style="danger")]]))
-
-async def broadcast_start(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    await safe_edit(q.message, f"📢 ابعت الرسالة ({len(users)} مستخدم):")
-    return BROADCAST_MSG
-
-async def broadcast_recv(update, context):
-    msg = update.message; text = msg.text or msg.caption or ""
-    sent, failed = 0, 0
-    status = await msg.reply_text("⏳ جاري...")
-    for uid in list(users.keys()):
-        if users[uid].get("banned"): continue
-        while True:
-            try:
-                if msg.photo: await context.bot.send_photo(int(uid), msg.photo[-1].file_id, caption=text or None)
-                elif msg.video: await context.bot.send_video(int(uid), msg.video.file_id, caption=text or None)
-                elif msg.document: await context.bot.send_document(int(uid), msg.document.file_id, caption=text or None)
-                else: await context.bot.send_message(int(uid), text)
-                sent += 1
-                break
-            except RetryAfter as e:
-                await asyncio.sleep(e.retry_after + 1)
-            except Exception:
-                failed += 1
-                break
-        if sent > 0 and sent % 25 == 0: await asyncio.sleep(1)
-    await status.edit_text(f"✅ {sent} وصلت\n❌ {failed} فشلت")
-    return ConversationHandler.END
-
-async def stats_q(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    total_pts = sum(u.get("points",0) for u in users.values())
-    txt = (f"📊 إحصائيات:\n\n👥 مستخدمين: {len(users)}\n"
-           f"💰 نقاط: {total_pts}\n📦 منتجات: {len(products)}\n"
-           f"🎟️ تذاكر يانصيب: {sum(lottery['tickets'].values())}\n"
-           f"🏆 الجايزة: {lottery['pool']}\n📩 تذاكر دعم: {len(tickets)}")
-    await safe_edit(q.message, txt, InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="admin_panel", style="danger")]]))
-
-async def export_csv_q(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    out = io.StringIO(); w = csv.writer(out)
-    w.writerow(["uid","points","streak","referred_by","joined"])
-    for uid,u in users.items():
-        w.writerow([uid, u.get("points",0), u.get("streak",0), u.get("referred_by",""), u.get("joined",0)])
-    out.seek(0)
-    await q.message.reply_document(io.BytesIO(out.read().encode("utf-8")), filename="users.csv")
-
-async def flash_sale_q(update, context):
-    q = update.callback_query
-    if not is_admin(q.from_user.id):
-        await q.answer(); return
-    fs = config["flash_sale"]
-    if fs["active"] and time.time() < fs["ends"]:
-        fs["active"] = False
-        msg = "✅ اتوقف العرض"
-    else:
-        fs["active"] = True; fs["discount"] = 20; fs["ends"] = time.time() + 3600
-        msg = "⚡ عرض ساعة! خصم 20%"
-    await save_async("config", config)
-    await q.answer(msg, show_alert=True)
-    await admin_panel_q(update, context, from_cmd=False, skip_answer=True)
-
-async def draw_lottery_q(update, context):
-    q = update.callback_query
-    if not is_admin(q.from_user.id):
-        await q.answer(); return
-    if not lottery["tickets"]:
-        await q.answer("⚠️ مفيش تذاكر", show_alert=True); return
-    pool = lottery["pool"]; participants = []
-    for uid,c in lottery["tickets"].items(): participants.extend([uid]*c)
-    winner = random.choice(participants)
-    wu = get_user(winner); wu["points"] += pool; await save_async("users", users)
-    lottery["tickets"] = {}; lottery["pool"] = 0; lottery["last_draw"] = int(time.time())
-    await save_async("lottery", lottery)
-    try: await context.bot.send_message(int(winner), f"🏆 مبروك! كسبت {pool} نقطة في اليانصيب!")
-    except: pass
-    await q.answer(f"🎉 الفايز: {winner}\n💰 الجايزة: {pool}", show_alert=True)
-
-async def add_coupon_start(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    await q.message.reply_text("🎟️ اسم الكوبون:")
-    return COUPON_NAME
-
-async def coupon_name_recv(update, context):
-    context.user_data["cname"] = update.message.text.strip().upper()
-    await update.message.reply_text("💰 نسبة الخصم %:"); return COUPON_DISC
-
-async def coupon_disc_recv(update, context):
-    try: 
-        disc = int(update.message.text.strip())
-        if not (0 < disc < 100): raise ValueError
-        context.user_data["cdisc"] = disc
-    except: await update.message.reply_text("⚠️ رقم بين 1 و 99"); return COUPON_DISC
-    await update.message.reply_text("🔢 عدد الاستخدامات:"); return COUPON_USES
-
-async def coupon_uses_recv(update, context):
-    try: 
-        uses = int(update.message.text.strip())
-        if uses <= 0: raise ValueError
-    except: await update.message.reply_text("⚠️ رقم أكبر من 0"); return COUPON_USES
-    name = context.user_data["cname"]
-    coupons[name] = {"discount": context.user_data["cdisc"], "uses": uses, "used": 0}
-    await save_async("coupons", coupons)
-    await update.message.reply_text(f"✅ كوبون {name} جاهز!")
-    context.user_data.clear(); return ConversationHandler.END
-
-async def tickets_list_q(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    open_t = {k:v for k,v in tickets.items() if not v["replied"]}
-    if not open_t:
-        await safe_edit(q.message, "📭 مفيش تذاكر", InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="admin_panel", style="danger")]])); return
-    
-    kb = []
-    for tid,t in list(open_t.items())[:10]:
-        kb.append([InlineKeyboardButton(f"رد على تذكرة {tid}", callback_data=f"reply_ticket_{tid}", style="primary")])
-    kb.append([InlineKeyboardButton("🔙 رجوع", callback_data="admin_panel", style="danger")])
-    await safe_edit(q.message, "📩 اختر تذكرة للرد عليها:", InlineKeyboardMarkup(kb))
-
-async def reply_ticket_start(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    tid = q.data.split("_")[-1]
-    if tid not in tickets: return
-    context.user_data["ticket_id"] = tid
-    await q.message.reply_text(f"✍️ الرد على تذكرة {tid}:\n\n{tickets[tid]['msg']}")
-    return ADMIN_REPLY
-
-async def admin_reply_recv(update, context):
-    tid = context.user_data.get("ticket_id")
-    if not tid or tid not in tickets:
-        await update.message.reply_text("⚠️ التذكرة مش موجودة"); return ConversationHandler.END
-    t = tickets[tid]
+async def add_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
-        await context.bot.send_message(int(t["uid"]), f"📞 رد الدعم:\n\n{update.message.text}")
-        t["replied"] = True; await save_async("tickets", tickets)
-        await update.message.reply_text("✅ اتبعت!")
-    except Exception as e:
-        await update.message.reply_text(f"❌ فشل: {e}")
-    context.user_data.clear(); return ConversationHandler.END
+        stock = int(update.message.text.strip())
+        if stock < -1: raise ValueError
+    except ValueError:
+        await update.message.reply_text("أدخل -1 أو صفرًا أو رقمًا موجبًا.")
+        return ADD_STOCK
+    context.user_data["new_product"]["stock"] = stock
+    await update.message.reply_text("أرسل ملف المنتج أو صورة أو فيديو للتسليم التلقائي، أو اكتب (بدون) للمنتج النصي:")
+    return ADD_FILE
 
-async def ban_user_start(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    await q.message.reply_text("🚫 ابعت UID:")
-    return BAN_INPUT
-
-async def ban_user_recv(update, context):
-    uid = update.message.text.strip()
-    if uid == str(ADMIN_ID):
-        await update.message.reply_text("⚠️ لا يمكنك حظر نفسك!")
-        return ConversationHandler.END
-    if uid in users:
-        users[uid]["banned"] = True; await save_async("users", users)
-        await update.message.reply_text(f"🚫 اتحظر {uid}")
+async def add_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    file_type, file_id = None, None
+    if msg.document:
+        file_type, file_id = "document", msg.document.file_id
+    elif msg.photo:
+        file_type, file_id = "photo", msg.photo[-1].file_id
+    elif msg.video:
+        file_type, file_id = "video", msg.video.file_id
+    elif msg.text and msg.text.strip() == "بدون":
+        pass
     else:
-        await update.message.reply_text("⚠️ مش موجود")
-    return ConversationHandler.END
-
-async def unban_user_start(update, context):
-    q = update.callback_query; await q.answer()
-    if not is_admin(q.from_user.id): return
-    await q.message.reply_text("✅ ابعت UID لفك الحظر:")
-    return UNBAN_INPUT
-
-async def unban_user_recv(update, context):
-    uid = update.message.text.strip()
-    if uid in users:
-        users[uid]["banned"] = False; await save_async("users", users)
-        await update.message.reply_text(f"✅ اتفك الحظر عن {uid}")
-    else:
-        await update.message.reply_text("⚠️ مش موجود")
-    return ConversationHandler.END
-
-async def set_rate_cmd(update, context):
-    if not is_admin(update.effective_user.id): return
-    if not context.args:
-        await update.message.reply_text("⚠️ Usage: /setrate 1"); return
-    try: config["star_per_point"] = int(context.args[0]); await save_async("config", config)
-    except: await update.message.reply_text("⚠️ اكتب رقم صحيح"); return
-    await update.message.reply_text(f"✅ سعر النقطة بقى {config['star_per_point']}⭐")
-
-async def set_daily_cmd(update, context):
-    if not is_admin(update.effective_user.id): return
-    if not context.args:
-        await update.message.reply_text("⚠️ Usage: /setdaily 20"); return
-    try: config["daily_gift"] = int(context.args[0]); await save_async("config", config)
-    except: await update.message.reply_text("⚠️ اكتب رقم صحيح"); return
-    await update.message.reply_text(f"✅ الهدية اليومية بقت {config['daily_gift']}")
-
-async def set_offers_cmd(update, context):
-    if not is_admin(update.effective_user.id): return
-    if not context.args:
-        await update.message.reply_text("⚠️ Usage: /setoffers 100:10 500:20"); return
-    try:
-        offers = [{"min":int(a.split(":")[0]),"discount":int(a.split(":")[1])} for a in context.args]
-        config["offers"] = offers; await save_async("config", config)
-    except: await update.message.reply_text("⚠️ صيغة غلط"); return
-    await update.message.reply_text("✅ العروض اتحدثت")
-
-async def cancel(update, context):
+        await msg.reply_text("أرسل ملفًا أو صورة أو فيديو، أو اكتب بدون.")
+        return ADD_FILE
+    p = context.user_data["new_product"]
+    pid = db.add_product(p["name"], p["description"], p["price"], p["stock"], file_type, file_id)
     context.user_data.clear()
-    await update.message.reply_text("❌ اتلغى", reply_markup=main_kb(update.effective_user.id))
+    await msg.reply_text(f"✅ تمت إضافة المنتج رقم #{pid}.\nسيتم إرسال إشعار للمستخدمين.", reply_markup=admin_kb())
+    await notify_new_product(context, pid)
     return ConversationHandler.END
 
-async def help_q(update, context):
-    q = update.callback_query; await q.answer()
-    txt = "📚 كل الأوامر:\n\n/start - القائمة الرئيسية\n/help - المساعدة\n/cancel - إلغاء أي عملية"
-    if is_admin(q.from_user.id):
-        txt += "\n\n⚙️ أوامر المدير:\n/admin - لوحة المدير\n/setrate - سعر النقطة\n/setdaily - الهدية اليومية\n/setoffers - العروض"
-    await safe_edit(q.message, txt, main_kb(q.from_user.id))
+async def admin_products_list(update: Update, context: ContextTypes.DEFAULT_TYPE, mode="edit"):
+    q = update.callback_query
+    if not admin(q.from_user.id):
+        await q.answer("غير مصرح.", show_alert=True); return
+    await q.answer()
+    mode = "delete" if q.data == "adm_delete" else "edit"
+    items = db.list_products(active_only=False)
+    if not items:
+        await q.message.edit_text("لا توجد منتجات.", reply_markup=admin_kb()); return
+    buttons = []
+    for p in items[:40]:
+        label = f"#{p['product_id']} {p['name'][:24]} ({'نشط' if p['active'] else 'متوقف'})"
+        buttons.append([InlineKeyboardButton(label, callback_data=f"{mode}:{p['product_id']}")])
+    buttons.append([InlineKeyboardButton("⬅️ لوحة المدير", callback_data="admin")])
+    await q.message.edit_text("اختر المنتج:", reply_markup=InlineKeyboardMarkup(buttons))
 
-async def help_cmd(update, context):
-    txt = "📚 كل الأوامر:\n\n/start - القائمة الرئيسية\n/help - المساعدة\n/cancel - إلغاء أي عملية"
-    if is_admin(update.effective_user.id):
-        txt += "\n\n⚙️ أوامر المدير:\n/admin - لوحة المدير\n/setrate - سعر النقطة\n/setdaily - الهدية اليومية\n/setoffers - العروض"
-    await update.message.reply_text(txt, reply_markup=main_kb(update.effective_user.id))
+async def edit_product_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not admin(q.from_user.id):
+        await q.answer("غير مصرح.", show_alert=True); return
+    await q.answer()
+    pid = int(q.data.split(":")[1])
+    p = db.get_product(pid)
+    if not p:
+        await q.message.reply_text("المنتج غير موجود."); return
+    context.user_data["edit_pid"] = pid
+    context.user_data["edit_product"] = p
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("الاسم", callback_data="field:name"),
+         InlineKeyboardButton("الوصف", callback_data="field:description")],
+        [InlineKeyboardButton("السعر", callback_data="field:price_points"),
+         InlineKeyboardButton("المخزون", callback_data="field:stock")],
+        [InlineKeyboardButton("تفعيل/إيقاف", callback_data="field:active"),
+         InlineKeyboardButton("ملف التسليم", callback_data="field:file")],
+        [InlineKeyboardButton("⬅️ رجوع", callback_data="adm_edit")]
+    ])
+    await q.message.edit_text(f"تعديل المنتج #{pid}: {p['name']}", reply_markup=kb)
+
+async def edit_field_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not admin(q.from_user.id):
+        await q.answer("غير مصرح.", show_alert=True); return ConversationHandler.END
+    await q.answer()
+    field = q.data.split(":")[1]
+    context.user_data["edit_field"] = field
+    if field == "active":
+        p = context.user_data["edit_product"]
+        new_active = 0 if p["active"] else 1
+        db.update_product(p["product_id"], p["name"], p["description"], p["price_points"],
+                          p["stock"], new_active, p["file_type"], p["file_id"])
+        await q.message.reply_text("تم تحديث حالة المنتج.")
+        return ConversationHandler.END
+    if field == "file":
+        await q.message.reply_text("أرسل الملف أو الصورة أو الفيديو الجديد، أو اكتب (بدون) لإزالة المرفق:")
+    else:
+        await q.message.reply_text("أرسل القيمة الجديدة:")
+    return EDIT_VALUE
+
+async def edit_value(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    p = context.user_data.get("edit_product")
+    field = context.user_data.get("edit_field")
+    if not p or not field:
+        await update.message.reply_text("انتهت جلسة التعديل.")
+        return ConversationHandler.END
+    name, desc, price, stock = p["name"], p["description"], p["price_points"], p["stock"]
+    file_type, file_id, active = p["file_type"], p["file_id"], p["active"]
+    msg = update.message
+    if field == "name":
+        name = msg.text.strip()
+        if not name or len(name) > 80:
+            await msg.reply_text("اسم غير صالح."); return EDIT_VALUE
+    elif field == "description":
+        desc = msg.text.strip()[:700]
+    elif field == "price_points":
+        try:
+            price = int(msg.text.strip())
+            if price <= 0: raise ValueError
+        except ValueError:
+            await msg.reply_text("السعر يجب أن يكون رقمًا موجبًا."); return EDIT_VALUE
+    elif field == "stock":
+        try:
+            stock = int(msg.text.strip())
+            if stock < -1: raise ValueError
+        except ValueError:
+            await msg.reply_text("أدخل -1 أو صفرًا أو رقمًا موجبًا."); return EDIT_VALUE
+    elif field == "file":
+        if msg.document: file_type, file_id = "document", msg.document.file_id
+        elif msg.photo: file_type, file_id = "photo", msg.photo[-1].file_id
+        elif msg.video: file_type, file_id = "video", msg.video.file_id
+        elif msg.text and msg.text.strip() == "بدون": file_type, file_id = None, None
+        else:
+            await msg.reply_text("أرسل ملفًا أو صورة أو فيديو أو اكتب بدون."); return EDIT_VALUE
+    db.update_product(p["product_id"], name, desc, price, stock, active, file_type, file_id)
+    context.user_data.clear()
+    await msg.reply_text("✅ تم تعديل المنتج.", reply_markup=admin_kb())
+    return ConversationHandler.END
+
+async def delete_product_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not admin(q.from_user.id):
+        await q.answer("غير مصرح.", show_alert=True); return
+    await q.answer()
+    pid = int(q.data.split(":")[1])
+    db.delete_product(pid)
+    await q.message.reply_text(f"تم إيقاف المنتج #{pid}.", reply_markup=admin_kb())
+
+async def report_text():
+    now = datetime.now(TZ)
+    start = datetime.combine(now.date(), dtime.min, tzinfo=TZ)
+    end = start + timedelta(days=1)
+    r = db.daily_report(int(start.timestamp()), int(end.timestamp()))
+    lines = [
+        f"📊 التقرير اليومي — {now:%Y-%m-%d}",
+        f"🛒 عدد الطلبات: {r['orders']}",
+        f"💰 إجمالي النقاط المصروفة في المبيعات: {r['points']}",
+        f"👥 مستخدمون جدد: {r['new_users']}",
+        "", "🏆 الأكثر مبيعًا:"
+    ]
+    lines += [f"• {x['product_name']} — {x['qty']} طلب" for x in r["top"]] or ["• لا توجد مبيعات اليوم."]
+    return "\n".join(lines)
+
+async def send_daily_report(context: ContextTypes.DEFAULT_TYPE):
+    if ADMIN_ID:
+        try:
+            await context.bot.send_message(ADMIN_ID, await report_text())
+        except TelegramError:
+            log.exception("Daily report send failed")
+
+async def admin_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not admin(q.from_user.id):
+        await q.answer("غير مصرح.", show_alert=True); return
+    await q.answer()
+    await q.message.reply_text(await report_text())
+
+async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not admin(q.from_user.id):
+        await q.answer("غير مصرح.", show_alert=True); return
+    await q.answer()
+    s = db.counts()
+    await q.message.reply_text(
+        f"📈 الإحصائيات\nالمستخدمون: {s['users']}\nالمنتجات النشطة: {s['products']}\n"
+        f"الطلبات: {s['orders']}\nإجمالي أرصدة النقاط: {s['points']}"
+    )
+
+async def admin_stock(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not admin(q.from_user.id):
+        await q.answer("غير مصرح.", show_alert=True); return
+    await q.answer()
+    rows = db.list_products(active_only=False)
+    text = "📦 المخزون:\n\n" + "\n".join(
+        f"#{p['product_id']} {p['name']}: {'غير محدود' if p['stock'] < 0 else p['stock']} — {'نشط' if p['active'] else 'متوقف'}"
+        for p in rows
+    )
+    await q.message.reply_text(text or "لا توجد منتجات.")
+
+async def admin_csv(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    import io
+    q = update.callback_query
+    if not admin(q.from_user.id):
+        await q.answer("غير مصرح.", show_alert=True); return
+    await q.answer()
+    data = db.export_sales_csv().encode("utf-8-sig")
+    await q.message.reply_document(document=io.BytesIO(data), filename="sales.csv", caption="سجل المبيعات")
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await admin_panel(update, context)
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    log.exception("Unhandled exception", exc_info=context.error)
+    if ADMIN_ID:
+        try:
+            await context.bot.send_message(ADMIN_ID, f"⚠️ حدث خطأ غير متوقع: {str(context.error)[:700]}")
+        except TelegramError:
+            pass
 
 async def post_init(app: Application):
-    user_commands = [
-        BotCommand("start", "القائمة الرئيسية"),
-        BotCommand("help", "المساعدة وكل الأوامر"),
-        BotCommand("cancel", "إلغاء أي عملية"),
-    ]
-    await app.bot.set_my_commands(user_commands)
-    
-    admin_commands = [
+    db.init_db()
+    app.job_queue.run_daily(
+        send_daily_report,
+        time=dtime(hour=REPORT_HOUR, minute=REPORT_MINUTE, tzinfo=TZ),
+        name="daily-sales-report"
+    )
+    from telegram import BotCommand
+    await app.bot.set_my_commands([
         BotCommand("start", "القائمة الرئيسية"),
         BotCommand("help", "المساعدة"),
-        BotCommand("cancel", "إلغاء أي عملية"),
-        BotCommand("admin", "لوحة المدير"),
-        BotCommand("setrate", "تغيير سعر النقطة"),
-        BotCommand("setdaily", "تغيير الهدية اليومية"),
-        BotCommand("setoffers", "تعديل العروض"),
-    ]
-    try:
-        await app.bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=ADMIN_ID))
-    except Exception as e:
-        logger.error(f"Failed to set admin commands: {e}")
+        BotCommand("coupon", "تفعيل كود خصم"),
+        BotCommand("cancel", "إلغاء العملية"),
+    ])
+    if ADMIN_ID:
+        from telegram import BotCommand, BotCommandScopeChat
+        await app.bot.set_my_commands(
+            [BotCommand("start", "القائمة الرئيسية"),
+             BotCommand("help", "المساعدة"),
+             BotCommand("admin", "لوحة المدير"),
+             BotCommand("newcoupon", "إنشاء كوبون خصم"),
+             BotCommand("coupon", "تفعيل كود خصم"),
+             BotCommand("cancel", "إلغاء العملية")],
+            scope=BotCommandScopeChat(chat_id=ADMIN_ID)
+        )
 
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.error("Exception while handling an update:", exc_info=context.error)
-    try:
-        err_txt = f"⚠️ خطأ في البوت:\n{str(context.error)}"
-        await context.bot.send_message(ADMIN_ID, err_txt[:4000])
-    except: pass
-
-def main():
+def build_app():
+    if not TOKEN or TOKEN in ("PUT_YOUR_BOT_TOKEN_HERE", "PUT_BOT_TOKEN_HERE"):
+        raise RuntimeError("ضع توكن البوت داخل متغير TOKEN في ملف bot.py")
+    if ADMIN_ID <= 0:
+        raise RuntimeError("ضع رقم حساب المدير داخل متغير ADMIN_ID في ملف bot.py")
+    db.configure(DB_PATH)
     app = Application.builder().token(TOKEN).post_init(post_init).build()
 
     add_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(add_start, pattern="^add_product$")],
+        entry_points=[CallbackQueryHandler(add_product_start, pattern="^adm_add$")],
         states={
-            ADD_NAME:[MessageHandler(filters.TEXT & ~filters.COMMAND, add_name)],
-            ADD_PRICE:[MessageHandler(filters.TEXT & ~filters.COMMAND, add_price)],
-            ADD_DESC:[MessageHandler(filters.TEXT & ~filters.COMMAND, add_desc)],
-            ADD_CATEGORY:[MessageHandler(filters.TEXT & ~filters.COMMAND, add_category)],
-            ADD_FILE:[MessageHandler(filters.Document.ALL | filters.PHOTO | filters.VIDEO | (filters.TEXT & ~filters.COMMAND), add_file)],
-        },
-        fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
-
-    buy_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(buy_points_start, pattern="^buy_points$")],
-        states={
-            BUY_PICK:[
-                CallbackQueryHandler(bundle_selected, pattern="^bundle_"),
-                CallbackQueryHandler(custom_amount_q, pattern="^custom_amount$"),
-                CallbackQueryHandler(back_main_q, pattern="^back_main$"),
-            ],
-            BUY_AMOUNT:[MessageHandler(filters.TEXT & ~filters.COMMAND, buy_amount_recv)],
-            BUY_COUPON:[MessageHandler(filters.TEXT & ~filters.COMMAND, coupon_recv),
-                       CallbackQueryHandler(skip_coupon_q, pattern="^skip_coupon$")],
-            BUY_CONFIRM:[CallbackQueryHandler(confirm_buy_q, pattern="^confirm_buy$"),
-                        CallbackQueryHandler(cancel_buy_q, pattern="^cancel_buy$")],
+            ADD_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_name)],
+            ADD_DESC: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_desc)],
+            ADD_PRICE: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_price)],
+            ADD_STOCK: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_stock)],
+            ADD_FILE: [MessageHandler(filters.Document.ALL | filters.PHOTO | filters.VIDEO | (filters.TEXT & ~filters.COMMAND), add_file)],
         },
         fallbacks=[CommandHandler("cancel", cancel)],
-        per_chat=True, per_user=True)
-
-    broadcast_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(broadcast_start, pattern="^broadcast$")],
-        states={BROADCAST_MSG:[MessageHandler(filters.TEXT | filters.PHOTO | filters.VIDEO | filters.Document.ALL, broadcast_recv)]},
-        fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
-
-    support_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(support_start, pattern="^support$")],
-        states={SUPPORT_MSG:[MessageHandler(filters.ALL & ~filters.COMMAND, support_recv)]},
-        fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
-
-    birthday_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(birthday_q, pattern="^birthday$")],
-        states={BIRTHDAY_INPUT:[MessageHandler(filters.TEXT & ~filters.COMMAND, birthday_recv)]},
-        fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
-
-    search_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(search_start, pattern="^search$")],
-        states={SEARCH_INPUT:[MessageHandler(filters.TEXT & ~filters.COMMAND, search_recv)]},
-        fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
-
-    coupon_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(add_coupon_start, pattern="^add_coupon$")],
-        states={
-            COUPON_NAME:[MessageHandler(filters.TEXT & ~filters.COMMAND, coupon_name_recv)],
-            COUPON_DISC:[MessageHandler(filters.TEXT & ~filters.COMMAND, coupon_disc_recv)],
-            COUPON_USES:[MessageHandler(filters.TEXT & ~filters.COMMAND, coupon_uses_recv)],
-        },
-        fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
-
-    ticket_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(reply_ticket_start, pattern="^reply_ticket_")],
-        states={ADMIN_REPLY:[MessageHandler(filters.TEXT & ~filters.COMMAND, admin_reply_recv)]},
-        fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
-
-    ban_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(ban_user_start, pattern="^ban_user$")],
-        states={BAN_INPUT:[MessageHandler(filters.TEXT & ~filters.COMMAND, ban_user_recv)]},
-        fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
-        
-    unban_conv = ConversationHandler(
-        entry_points=[CallbackQueryHandler(unban_user_start, pattern="^unban_user$")],
-        states={UNBAN_INPUT:[MessageHandler(filters.TEXT & ~filters.COMMAND, unban_user_recv)]},
-        fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
-
+        per_chat=True, per_user=True
+    )
+    edit_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(edit_field_pick, pattern="^field:")],
+        states={EDIT_VALUE: [MessageHandler(filters.Document.ALL | filters.PHOTO | filters.VIDEO | (filters.TEXT & ~filters.COMMAND), edit_value)]},
+        fallbacks=[CommandHandler("cancel", cancel)],
+        per_chat=True, per_user=True
+    )
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("setrate", set_rate_cmd))
-    app.add_handler(CommandHandler("setdaily", set_daily_cmd))
-    app.add_handler(CommandHandler("setoffers", set_offers_cmd))
     app.add_handler(CommandHandler("cancel", cancel))
-    
-    for c in [add_conv, buy_conv, broadcast_conv, support_conv, birthday_conv, search_conv, coupon_conv, ticket_conv, ban_conv, unban_conv]:
-        app.add_handler(c)
-
-    app.add_handler(CallbackQueryHandler(admin_panel_open_q, pattern="^admin_panel$"))
-    app.add_handler(CallbackQueryHandler(my_points_q, pattern="^my_points$"))
-    app.add_handler(CallbackQueryHandler(daily_q, pattern="^daily$"))
-    app.add_handler(CallbackQueryHandler(show_offers_q, pattern="^show_offers$"))
-    app.add_handler(CallbackQueryHandler(shop_q, pattern="^shop$"))
-    app.add_handler(CallbackQueryHandler(view_q, pattern="^view_"))
-    app.add_handler(CallbackQueryHandler(buy_tool_q, pattern="^buy_(?!points$)"))
-    app.add_handler(CallbackQueryHandler(rate_menu_q, pattern="^rate_menu_"))
-    app.add_handler(CallbackQueryHandler(rate_q, pattern="^rate_"))
-    app.add_handler(CallbackQueryHandler(wheel_q, pattern="^wheel$"))
-    app.add_handler(CallbackQueryHandler(mystery_q, pattern="^mystery$"))
-    app.add_handler(CallbackQueryHandler(leaderboard_q, pattern="^leaderboard$"))
-    app.add_handler(CallbackQueryHandler(quests_q, pattern="^quests$"))
-    app.add_handler(CallbackQueryHandler(referral_q, pattern="^referral$"))
-    app.add_handler(CallbackQueryHandler(my_purchases_q, pattern="^my_purchases$"))
-    app.add_handler(CallbackQueryHandler(lottery_open_q, pattern="^lottery$"))
-    app.add_handler(CallbackQueryHandler(lottery_buy_q, pattern="^lottery_buy$"))
-    app.add_handler(CallbackQueryHandler(del_start, pattern="^del_product$"))
-    app.add_handler(CallbackQueryHandler(del_confirm, pattern="^del_"))
-    app.add_handler(CallbackQueryHandler(list_q, pattern="^list_products$"))
-    app.add_handler(CallbackQueryHandler(stats_q, pattern="^stats$"))
-    app.add_handler(CallbackQueryHandler(export_csv_q, pattern="^export_csv$"))
-    app.add_handler(CallbackQueryHandler(flash_sale_q, pattern="^flash_sale$"))
-    app.add_handler(CallbackQueryHandler(draw_lottery_q, pattern="^draw_lottery$"))
-    app.add_handler(CallbackQueryHandler(tickets_list_q, pattern="^tickets_list$"))
-    app.add_handler(CallbackQueryHandler(help_q, pattern="^help$"))
-    app.add_handler(CallbackQueryHandler(back_main_q, pattern="^back_main$"))
+    app.add_handler(CommandHandler("admin", admin_command))
+    app.add_handler(CommandHandler("coupon", coupon_command))
+    app.add_handler(CommandHandler("newcoupon", create_coupon_command))
+    app.add_handler(add_conv)
+    app.add_handler(edit_conv)
+    app.add_handler(CallbackQueryHandler(shop, pattern="^shop$"))
+    app.add_handler(CallbackQueryHandler(product_view, pattern="^product:"))
+    app.add_handler(CallbackQueryHandler(buy_product, pattern="^buy:"))
+    app.add_handler(CallbackQueryHandler(reorder_product, pattern="^reorder:"))
+    app.add_handler(CallbackQueryHandler(balance, pattern="^balance$"))
+    app.add_handler(CallbackQueryHandler(orders, pattern="^orders$"))
+    app.add_handler(CallbackQueryHandler(orders_page, pattern="^orders_page:"))
+    app.add_handler(CallbackQueryHandler(points_menu, pattern="^points$"))
+    app.add_handler(CallbackQueryHandler(stars_invoice, pattern="^stars:"))
+    app.add_handler(CallbackQueryHandler(admin_panel, pattern="^admin$"))
+    app.add_handler(CallbackQueryHandler(admin_products_list, pattern="^adm_edit$"))
+    app.add_handler(CallbackQueryHandler(admin_products_list, pattern="^adm_delete$"))
+    app.add_handler(CallbackQueryHandler(edit_product_pick, pattern="^edit:"))
+    app.add_handler(CallbackQueryHandler(delete_product_pick, pattern="^delete:"))
+    app.add_handler(CallbackQueryHandler(admin_stock, pattern="^adm_stock$"))
+    app.add_handler(CallbackQueryHandler(admin_report, pattern="^adm_report$"))
+    app.add_handler(CallbackQueryHandler(admin_stats, pattern="^adm_stats$"))
+    app.add_handler(CallbackQueryHandler(admin_csv, pattern="^adm_csv$"))
+    app.add_handler(CallbackQueryHandler(home_callback, pattern="^home$"))
+    app.add_handler(CallbackQueryHandler(user_help, pattern="^help_user$"))
+    app.add_handler(CallbackQueryHandler(rate_callback, pattern="^rate:"))
     app.add_handler(PreCheckoutQueryHandler(precheckout))
-    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, success_pay))
-
+    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
     app.add_error_handler(error_handler)
+    return app
 
-    print("✅ البوت شغال...")
-    app.run_polling()
+def main():
+    app = build_app()
+    print("Store Bot V2 is running...")
+    app.run_polling(drop_pending_updates=False)
 
 if __name__ == "__main__":
     main()
