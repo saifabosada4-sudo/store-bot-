@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # بوت متجر — النسخة النهائية (بالألوان وبدون أخطاء)
-import json, time, asyncio, csv, io, html, logging, uuid, os
+import json, time, asyncio, csv, io, html, logging, uuid, os, re
+import httpx
 from datetime import datetime, timezone
 from pathlib import Path
 from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice,
@@ -11,13 +12,17 @@ from telegram.ext import (Application, ContextTypes, ConversationHandler,
     PreCheckoutQueryHandler, filters)
 
 # ============ الإعدادات ============
-# ⚠️ غير البيانات دي
-TOKEN = "8960795505:AAGlSXmmPbRFX09BQxDvuATY4PidrOnnt6g"
-ADMIN_ID = 7112513322
-BOT_USERNAME = "store54381bot"
+# ضع القيم الحقيقية في GitHub Actions Secrets:
+# BOT_TOKEN و OPENROUTER_API_KEY
+TOKEN = os.getenv("BOT_TOKEN", "").strip()
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-oss-120b").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "7112513322"))
+BOT_USERNAME = os.getenv("BOT_USERNAME", "store54381bot").strip()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+recent_errors = []
 
 DATA = Path("store_data"); DATA.mkdir(exist_ok=True)
 def F(n): return DATA / f"{n}.json"
@@ -147,6 +152,7 @@ BIRTHDAY_INPUT = 600
 SEARCH_INPUT = 700
 COUPON_NAME, COUPON_DISC, COUPON_USES = 800, 801, 802
 BAN_INPUT, UNBAN_INPUT = 900, 901
+AI_CHAT = 1000
 
 # ================== المستخدم ==================
 async def start(update, context):
@@ -306,20 +312,45 @@ async def birthday_q(update, context):
     if u["birthday"]:
         await safe_edit(q.message, f"🎂 عيد ميلادك: {u['birthday']}", main_kb(q.from_user.id))
         return ConversationHandler.END
-    await q.message.reply_text("🎂 اكتب تاريخ ميلادك (مثال: 15-08)")
+    await q.message.reply_text(
+        "🎂 اكتب تاريخ ميلادك بصيغة يوم-شهر.\n"
+        "مثال: 29-07 يعني 29 يوليو.\n"
+        "يمكنك أيضًا كتابة 29/07."
+    )
     return BIRTHDAY_INPUT
 
 async def birthday_recv(update, context):
+    raw = (update.message.text or "").strip().replace("/", "-").replace(".", "-")
     try:
-        d, m = update.message.text.strip().split("-")
-        if not (1 <= int(d) <= 31 and 1 <= int(m) <= 12): raise ValueError
+        parts = [x.strip() for x in raw.split("-")]
+        if len(parts) != 2 or not all(re.fullmatch(r"\d{1,2}", x) for x in parts):
+            raise ValueError("format")
+        first, second = map(int, parts)
+
+        # الصيغة الأساسية يوم-شهر. نقبل شهر-يوم فقط إذا كانت واضحة بلا التباس:
+        # مثال 7-29 تعني 29 يوليو، لأن 29 لا يمكن أن يكون شهرًا.
+        if second > 12 and 1 <= first <= 12:
+            month, day = first, second
+        else:
+            day, month = first, second
+
+        # سنة كبيسة مرجعية لقبول 29 فبراير والتحقق من الأيام الفعلية.
+        datetime.strptime(f"2000-{month:02d}-{day:02d}", "%Y-%m-%d")
         u = get_user(update.effective_user.id)
-        u["birthday"] = f"{int(d):02d}-{int(m):02d}"
+        u["birthday"] = f"{day:02d}-{month:02d}"
         await save_async("users", users)
-        await update.message.reply_text("✅ اتسجل! هتاخد هدية يوم عيد ميلادك 🎁", reply_markup=main_kb(update.effective_user.id))
-    except:
-        await update.message.reply_text("⚠️ الصيغة: يوم-شهر"); return BIRTHDAY_INPUT
-    return ConversationHandler.END
+        await update.message.reply_text(
+            f"✅ اتسجل تاريخ ميلادك: {u['birthday']} 🎂",
+            reply_markup=main_kb(update.effective_user.id)
+        )
+        return ConversationHandler.END
+    except (ValueError, TypeError):
+        await update.message.reply_text(
+            "⚠️ التاريخ غير صحيح. اكتب يوم-شهر، مثال 29-07.\n"
+            "لو كتبت 7-29 هيتفهم تلقائيًا على إنه 29 يوليو. "
+            "يمكنك كتابة 29-02 للسنة الكبيسة."
+        )
+        return BIRTHDAY_INPUT
 
 async def search_start(update, context):
     q = update.callback_query; await q.answer()
@@ -680,6 +711,7 @@ async def admin_panel_q(update, context, from_cmd=False, skip_answer=False):
          InlineKeyboardButton("🚫 حظر", callback_data="ban_user", style="danger"),
          InlineKeyboardButton("✅ فك حظر", callback_data="unban_user", style="success")],
         [InlineKeyboardButton("📋 المنتجات", callback_data="list_products", style="primary")],
+        [InlineKeyboardButton("🤖 الموظف الذكي", callback_data="ai_manager", style="success")],
         [InlineKeyboardButton("🔙 رجوع", callback_data="back_main", style="danger")],
     ]
     txt = (f"🔧 لوحة المدير\n👥 مستخدمين: {len(users)}\n"
@@ -1018,6 +1050,165 @@ async def cancel(update, context):
     await update.message.reply_text("❌ اتلغى", reply_markup=main_kb(update.effective_user.id))
     return ConversationHandler.END
 
+async def ai_manager_start(update, context):
+    q = update.callback_query
+    await q.answer()
+    if not is_admin(q.from_user.id):
+        await q.message.reply_text("⛔ هذه الميزة للمدير فقط.")
+        return ConversationHandler.END
+    context.user_data["ai_history"] = []
+    await q.message.reply_text(
+        "🤖 أهلًا يا مدير! أنا موظف المتجر الذكي.\n\n"
+        "اسألني عن حالة المتجر أو الأخطاء والتقارير.\n"
+        "أمثلة:\n• البوت عامل إيه؟\n• اعرض تقرير الطلبات\n"
+        "• اعمل كوبون SALE خصم 20 عدد 100\n"
+        "• اعمل عروض 100:10 500:20\n\n"
+        "اكتب /cancel للخروج. أي تغيير إداري يحتاج موافقتك.")
+    return AI_CHAT
+
+
+def manager_report():
+    total_orders = sum(len(v) for v in purchases.values())
+    total_points = sum(int(u.get("points", 0) or 0) for u in users.values())
+    active_users = sum(1 for u in users.values() if not u.get("banned"))
+    open_tickets = sum(1 for t in tickets.values() if not t.get("replied"))
+    return ("تقرير المتجر الحالي:\n"
+            f"عدد الحسابات المسجلة: {len(users)}\n"
+            f"الحسابات غير المحظورة: {active_users}\n"
+            f"عدد المنتجات: {len(products)}\n"
+            f"عدد الطلبات المسجلة: {total_orders}\n"
+            f"مجموع أرصدة النقاط: {total_points}\n"
+            f"عدد الكوبونات: {len(coupons)}\n"
+            f"تذاكر الدعم التي لم يتم الرد عليها: {open_tickets}\n"
+            f"عدد المدفوعات المسجلة: {len(payments)}\n"
+            + "آخر الأخطاء المسجلة: " + (" | ".join(recent_errors[-5:]) if recent_errors else "لا توجد أخطاء مسجلة منذ بدء التشغيل"))
+
+
+async def ask_openrouter(messages):
+    if not OPENROUTER_API_KEY:
+        return "⚠️ مفتاح OpenRouter غير مضبوط. أضف OPENROUTER_API_KEY في GitHub Secrets ثم أعد تشغيل الـWorkflow."
+    headers = {"Authorization": f"Bearer {OPENROUTER_API_KEY}",
+               "Content-Type": "application/json",
+               "HTTP-Referer": "https://github.com/",
+               "X-Title": "Tools Store AI Manager"}
+    payload = {"model": OPENROUTER_MODEL, "messages": messages, "temperature": 0.3, "max_tokens": 900}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(35.0, connect=10.0)) as client:
+            response = await client.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=payload)
+            response.raise_for_status()
+            data = response.json()
+            return data["choices"][0]["message"]["content"].strip()
+    except httpx.TimeoutException:
+        return "⚠️ خدمة الذكاء الاصطناعي تأخرت في الرد. جرّب مرة أخرى بعد قليل."
+    except httpx.HTTPStatusError as e:
+        return f"⚠️ خدمة الذكاء الاصطناعي رفضت الطلب (HTTP {e.response.status_code}). راجع المفتاح والرصيد وإعدادات النموذج."
+    except (httpx.HTTPError, KeyError, IndexError, ValueError) as e:
+        logger.exception("OpenRouter request failed")
+        return "⚠️ تعذر الاتصال بموظف الذكاء الاصطناعي حاليًا. تم تسجيل المشكلة في سجل التشغيل."
+
+
+async def ai_manager_recv(update, context):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ غير مصرح لك.")
+        return ConversationHandler.END
+    text_in = (update.message.text or "").strip()
+    if not text_in:
+        await update.message.reply_text("اكتب رسالة نصية أو /cancel للخروج.")
+        return AI_CHAT
+
+    # أوامر محددة ومحدودة، مع تأكيد صريح قبل تغيير بيانات المتجر.
+    coupon_match = re.fullmatch(r"اعمل\s+كوبون\s+([A-Za-z0-9_-]{3,24})\s+خصم\s+(\d{1,2})\s+عدد\s+(\d{1,6})", text_in, re.I)
+    if coupon_match:
+        name, discount, uses = coupon_match.group(1).upper(), int(coupon_match.group(2)), int(coupon_match.group(3))
+        if not 1 <= discount <= 90 or uses < 1:
+            await update.message.reply_text("⚠️ الخصم لازم يكون من 1 إلى 90% وعدد الاستخدامات أكبر من صفر.")
+            return AI_CHAT
+        if name in coupons:
+            await update.message.reply_text("⚠️ الكوبون ده موجود بالفعل. اختار اسمًا آخر.")
+            return AI_CHAT
+        context.user_data["ai_pending_action"] = {"type":"coupon", "name":name, "discount":discount, "uses":uses}
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ موافق، أنشئ الكوبون", callback_data="ai_confirm"), InlineKeyboardButton("❌ إلغاء", callback_data="ai_cancel")]])
+        await update.message.reply_text(f"راجع العملية قبل التنفيذ:\n🎟️ الكوبون: {name}\n💰 الخصم: {discount}%\n🔢 الاستخدامات: {uses}", reply_markup=kb)
+        return AI_CHAT
+
+    offers_match = re.fullmatch(r"اعمل\s+عروض\s+((?:\d{1,7}:\d{1,2}\s*)+)", text_in, re.I)
+    if offers_match:
+        try:
+            offers = [{"min":int(x.split(":")[0]), "discount":int(x.split(":")[1])} for x in offers_match.group(1).split()]
+            if any(o["min"] < 1 or not 0 <= o["discount"] <= 90 for o in offers): raise ValueError
+            offers.sort(key=lambda x:x["min"])
+            if len({o["min"] for o in offers}) != len(offers): raise ValueError
+        except ValueError:
+            await update.message.reply_text("⚠️ الصيغة غير صحيحة. مثال: اعمل عروض 100:10 500:20")
+            return AI_CHAT
+        context.user_data["ai_pending_action"] = {"type":"offers", "offers":offers}
+        summary = "\n".join(f"• من {o['min']} نقطة: خصم {o['discount']}%" for o in offers)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ موافق، فعّل العروض", callback_data="ai_confirm"), InlineKeyboardButton("❌ إلغاء", callback_data="ai_cancel")]])
+        await update.message.reply_text("راجع العروض قبل تفعيلها:\n" + summary, reply_markup=kb)
+        return AI_CHAT
+
+    if any(word in text_in.lower() for word in ("تقرير", "احصائ", "إحصائ", "عامل ايه", "حالة المتجر", "الطلبات")):
+        report = manager_report()
+    else:
+        report = "لا توجد بيانات تقرير مطلوبة في هذه الرسالة."
+
+    history = context.user_data.setdefault("ai_history", [])
+    system_prompt = ("أنت موظف إداري مساعد لمتجر تيليجرام. تحدث بالعربية المصرية الواضحة. "
+        "استخدم تقرير المتجر التالي عند الحاجة، ولا تخترع أرقامًا أو تدّعي أنك نفذت إجراءً. "
+        "لا تطلب أسرارًا أو رموز دخول. لا تنفذ حذفًا أو حظرًا أو تعديل مدفوعات. "
+        "أي تعديل في بيانات المتجر يتم فقط عبر أزرار التأكيد المحددة في البرنامج. "
+        "إذا أبلغك المدير عن خطأ، اشرح الاحتمالات واطلب سجل الخطأ إن لم يكن متاحًا. "
+        "لا تدّع إصلاح كود البوت أو نشر تحديث بنفسك.")
+    messages = [{"role":"system", "content":system_prompt + "\n\n" + report}]
+    messages.extend(history[-8:])
+    messages.append({"role":"user", "content":text_in})
+    wait = await update.message.reply_text("🤖 بفكر وبراجع المعلومات...")
+    answer = await ask_openrouter(messages)
+    history.extend([{"role":"user", "content":text_in}, {"role":"assistant", "content":answer}])
+    history[:] = history[-10:]
+    try:
+        await wait.edit_text(answer[:4000])
+    except BadRequest:
+        await update.message.reply_text(answer[:4000])
+    return AI_CHAT
+
+
+async def ai_manager_confirm(update, context):
+    q = update.callback_query
+    await q.answer()
+    if not is_admin(q.from_user.id):
+        await q.message.reply_text("⛔ غير مصرح لك.")
+        return ConversationHandler.END
+    action = context.user_data.get("ai_pending_action")
+    if not action:
+        await q.message.reply_text("⚠️ مفيش عملية معلقة.")
+        return AI_CHAT
+    if action["type"] == "coupon":
+        name = action["name"]
+        if name in coupons:
+            await q.message.reply_text("⚠️ الكوبون موجود بالفعل؛ لم يتم إنشاء نسخة مكررة.")
+        else:
+            coupons[name] = {"discount":action["discount"], "uses":action["uses"], "used":0}
+            await save_async("coupons", coupons)
+            await q.message.reply_text(f"✅ تم إنشاء الكوبون {name} بخصم {action['discount']}% وعدد {action['uses']} استخدام.")
+    elif action["type"] == "offers":
+        config["offers"] = action["offers"]
+        await save_async("config", config)
+        await q.message.reply_text("✅ تم حفظ العروض الجديدة.")
+    context.user_data.pop("ai_pending_action", None)
+    return AI_CHAT
+
+
+async def ai_manager_cancel(update, context):
+    q = update.callback_query
+    await q.answer("تم الإلغاء")
+    if not is_admin(q.from_user.id):
+        return AI_CHAT
+    context.user_data.pop("ai_pending_action", None)
+    await q.message.reply_text("❌ تم إلغاء العملية. لم يتم تغيير أي بيانات.")
+    return AI_CHAT
+
+
 async def help_q(update, context):
     q = update.callback_query; await q.answer()
     txt = "📚 كل الأوامر:\n\n/start - القائمة الرئيسية\n/help - المساعدة\n/cancel - إلغاء أي عملية"
@@ -1055,12 +1246,21 @@ async def post_init(app: Application):
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.error("Exception while handling an update:", exc_info=context.error)
+    recent_errors.append(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | {type(context.error).__name__}: {str(context.error)[:500]}")
+    del recent_errors[:-20]
     try:
-        err_txt = f"⚠️ خطأ في البوت:\n{str(context.error)}"
+        err_txt = ("🚨 تنبيه خطأ في البوت\n"
+                   f"النوع: {type(context.error).__name__}\n"
+                   f"التفاصيل: {str(context.error)[:2500]}\n\n"
+                   "تم تسجيل الخطأ في سجل التشغيل. أرسل التفاصيل لموظف AI لتحليل السبب واقتراح إصلاح؛ "
+                   "لن يغيّر الموظف ملفات الكود أو ينشرها تلقائيًا.")
         await context.bot.send_message(ADMIN_ID, err_txt[:4000])
-    except: pass
+    except Exception:
+        logger.exception("Could not notify admin about error")
 
 def main():
+    if not TOKEN:
+        raise RuntimeError("متغير BOT_TOKEN غير موجود. أضفه في GitHub Secrets واربطه بملف YAML.")
     app = Application.builder().token(TOKEN).post_init(post_init).build()
 
     add_conv = ConversationHandler(
@@ -1135,6 +1335,15 @@ def main():
         states={UNBAN_INPUT:[MessageHandler(filters.TEXT & ~filters.COMMAND, unban_user_recv)]},
         fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
 
+    ai_manager_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(ai_manager_start, pattern="^ai_manager$")],
+        states={AI_CHAT:[
+            MessageHandler(filters.TEXT & ~filters.COMMAND, ai_manager_recv),
+            CallbackQueryHandler(ai_manager_confirm, pattern="^ai_confirm$"),
+            CallbackQueryHandler(ai_manager_cancel, pattern="^ai_cancel$"),
+        ]},
+        fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
+
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -1143,7 +1352,7 @@ def main():
     app.add_handler(CommandHandler("setoffers", set_offers_cmd))
     app.add_handler(CommandHandler("cancel", cancel))
     
-    for c in [add_conv, buy_conv, broadcast_conv, support_conv, birthday_conv, search_conv, coupon_conv, ticket_conv, ban_conv, unban_conv]:
+    for c in [add_conv, buy_conv, broadcast_conv, support_conv, birthday_conv, search_conv, coupon_conv, ticket_conv, ban_conv, unban_conv, ai_manager_conv]:
         app.add_handler(c)
 
     app.add_handler(CallbackQueryHandler(admin_panel_open_q, pattern="^admin_panel$"))
