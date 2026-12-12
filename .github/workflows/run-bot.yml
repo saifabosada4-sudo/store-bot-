@@ -11,7 +11,6 @@ on:
 
   workflow_dispatch:
 
-# منع تشغيل أكثر من نسخة من البوت في نفس الوقت
 concurrency:
   group: telegram-store-bot
   cancel-in-progress: true
@@ -39,10 +38,16 @@ jobs:
         run: |
           python -m py_compile bot.py
 
+      - name: Run Bot Tests
+        run: |
+          python -m unittest -v test_bot
+
       - name: Run Bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           OPENROUTER_MODEL: openai/gpt-oss-120b
           ADMIN_ID: "7112513322"
           BOT_USERNAME: store54381bot
