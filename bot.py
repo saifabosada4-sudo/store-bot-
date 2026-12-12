@@ -1,31 +1,77 @@
 # -*- coding: utf-8 -*-
-# بوت متجر — النسخة النهائية (بالألوان وبدون أخطاء)
-import json, time, asyncio, csv, io, html, logging, uuid, os, re
+# بوت متجر — النسخة النهائية (بالألوان) + قاعدة بيانات Supabase الدائمة
+#
+# الأسرار تُقرأ من متغيرات البيئة فقط (GitHub Secrets):
+#   BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY, OPENROUTER_API_KEY
+# اختيارية: ADMIN_ID, BOT_USERNAME, OPENROUTER_MODEL, ALLOW_LOCAL_STORAGE
+import json, time, asyncio, csv, io, html, logging, uuid, os, re, sys, base64, inspect, random
 import httpx
 from datetime import datetime, timezone
 from pathlib import Path
-from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice,
-                      BotCommand, BotCommandScopeChat)
+from telegram import (Update, InlineKeyboardButton as _PTBInlineKeyboardButton, InlineKeyboardMarkup,
+                      LabeledPrice, BotCommand, BotCommandScopeChat)
 from telegram.error import BadRequest, RetryAfter, Forbidden
 from telegram.ext import (Application, ContextTypes, ConversationHandler,
     MessageHandler, CallbackQueryHandler, CommandHandler,
     PreCheckoutQueryHandler, filters)
 
 # ============ الإعدادات ============
-# ضع القيم الحقيقية في GitHub Actions Secrets:
-# BOT_TOKEN و OPENROUTER_API_KEY
+# ضع القيم الحقيقية في GitHub Actions Secrets (لا تكتبها في الكود أبدًا):
+# BOT_TOKEN و SUPABASE_URL و SUPABASE_KEY و OPENROUTER_API_KEY
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openai/gpt-oss-120b").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "7112513322"))
-BOT_USERNAME = os.getenv("BOT_USERNAME", "store54381bot").strip()
+OPENROUTER_MODEL = (os.getenv("OPENROUTER_MODEL") or "openai/gpt-oss-120b").strip()
+ADMIN_ID = int((os.getenv("ADMIN_ID") or "7112513322").strip())
+BOT_USERNAME = (os.getenv("BOT_USERNAME") or "store54381bot").strip()
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
+# التخزين المحلي (ملفات JSON) للتجارب فقط. على GitHub Actions يضيع عند انتهاء التشغيل.
+ALLOW_LOCAL_STORAGE = os.getenv("ALLOW_LOCAL_STORAGE", "").strip() == "1"
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+# ---------- إخفاء الأسرار من السجلات ورسائل الأخطاء ----------
+_BOT_URL_TOKEN_RE = re.compile(r"bot\d{6,}:[A-Za-z0-9_-]{20,}")
+
+def redact(text):
+    text = str(text)
+    for secret in (TOKEN, SUPABASE_KEY, OPENROUTER_API_KEY):
+        if secret and len(secret) >= 8:
+            text = text.replace(secret, "***")
+    return _BOT_URL_TOKEN_RE.sub("bot***", text)
+
+class RedactingFormatter(logging.Formatter):
+    def format(self, record):
+        return redact(super().format(record))
+
+_log_handler = logging.StreamHandler()
+_log_handler.setFormatter(RedactingFormatter("%(asctime)s - %(levelname)s - %(message)s"))
+logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
+# httpx يطبع رابط الطلب كاملًا (وفيه توكن البوت) عند مستوى INFO — نخفضه حتى لا يظهر التوكن في سجل GitHub.
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 recent_errors = []
 
+# ---------- توافق أزرار الألوان (style) مع إصدارات المكتبة ----------
+try:
+    _BTN_HAS_STYLE = "style" in inspect.signature(_PTBInlineKeyboardButton.__init__).parameters
+except (TypeError, ValueError):
+    _BTN_HAS_STYLE = False
+
+def InlineKeyboardButton(text, *args, style=None, **kwargs):
+    """نفس زر المكتبة مع دعم style. لو الإصدار قديم يُرسل style عبر api_kwargs بدل أن ينهار البوت."""
+    if style is not None:
+        if _BTN_HAS_STYLE:
+            kwargs["style"] = style
+        else:
+            api = dict(kwargs.pop("api_kwargs", None) or {})
+            api["style"] = style
+            kwargs["api_kwargs"] = api
+    return _PTBInlineKeyboardButton(text, *args, **kwargs)
+
+# ============ التخزين ============
 DATA = Path("store_data"); DATA.mkdir(exist_ok=True)
 def F(n): return DATA / f"{n}.json"
+UNSETTLED_FILE = DATA / "unsettled_payments.json"
 
 _locks = {}
 def get_lock(name):
@@ -34,43 +80,347 @@ def get_lock(name):
     return _locks[name]
 
 def load(p, d):
-    try: return json.load(open(p, encoding="utf-8")) if p.is_file() else d
-    except: return d
+    """يقرأ ملف JSON محلي. لو الملف موجود لكنه تالف نوقف التشغيل بدل أن نبدأ فارغين ونمسح البيانات."""
+    if not p.is_file():
+        return d
+    try:
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"تعذر قراءة الملف {p}: {e}. تم إيقاف التشغيل حتى لا تُستبدل بياناتك ببيانات فارغة.") from e
 
-async def save_async(name, data):
-    # Write to a temporary file first so an interrupted write is less likely to corrupt JSON.
-    async with get_lock(name):
-        target = F(name)
-        temp = target.with_name(target.name + ".tmp")
+products = {}
+users = {}
+ratings = {}
+coupons = {}
+tickets = {}
+purchases = {}
+payments = {}
+pending_payments = {}
+config = {}
+unsettled_payments = {}   # مدفوعات وصلت من تيليجرام لكن لم تُسجَّل بعد في Supabase (تُعاد محاولتها تلقائيًا)
+
+STORES = {"products": products, "users": users, "ratings": ratings, "coupons": coupons,
+          "tickets": tickets, "purchases": purchases, "payments": payments,
+          "pending_payments": pending_payments, "config": config}
+TABLES = {"products": "products", "users": "users", "ratings": "ratings", "coupons": "coupons",
+          "tickets": "tickets", "purchases": "purchases", "payments": "payments",
+          "pending_payments": "pending_payments", "config": "bot_config"}
+NO_DELETE = {"users", "payments", "purchases"}   # لا نحذف هذه الصفوف من القاعدة أبدًا من داخل البوت
+APPEND_ONLY = {"payments"}                      # سجل المدفوعات لا يُعدَّل بعد كتابته
+
+
+class StorageError(Exception):
+    """فشل قراءة/حفظ البيانات في Supabase بعد كل المحاولات."""
+
+
+RETRY_ATTEMPTS = 5
+RETRY_BASE_DELAY = 0.5
+
+
+def key_role(key):
+    if key.startswith("sb_secret_"): return "service_role"
+    if key.startswith("sb_publishable_"): return "anon"
+    parts = key.split(".")
+    if len(parts) == 3:
+        try:
+            payload = parts[1] + "=" * (-len(parts[1]) % 4)
+            return json.loads(base64.urlsafe_b64decode(payload)).get("role", "unknown")
+        except Exception:
+            return "unknown"
+    return "unknown"
+
+def check_supabase_key(key):
+    if key_role(key) in ("anon", "authenticated"):
+        raise RuntimeError("SUPABASE_KEY مفتاح عام (anon/publishable). البوت يحتاج المفتاح السري للخادم "
+                           "(sb_secret_... أو service_role) محفوظًا في GitHub Secrets فقط.")
+
+
+class SupabaseStore:
+    """اتصال مباشر بـ PostgREST الخاص بـ Supabase عبر httpx مع إعادة محاولة تلقائية."""
+    PAGE = 1000
+    UPSERT_BATCH = 200
+
+    def __init__(self, url, key):
+        self.base = url.rstrip("/") + "/rest/v1"
+        self.headers = {"apikey": key, "Content-Type": "application/json"}
+        if key.count(".") == 2:                      # المفاتيح القديمة (JWT) تحتاج Authorization أيضًا
+            self.headers["Authorization"] = f"Bearer {key}"
+        self._client = None
+
+    def _get_client(self):
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0))
+        return self._client
+
+    async def aclose(self):
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    async def _request(self, method, path, *, params=None, body=None, prefer=None):
+        headers = dict(self.headers)
+        if prefer: headers["Prefer"] = prefer
+        last = "unknown"
+        for attempt in range(RETRY_ATTEMPTS):
+            try:
+                r = await self._get_client().request(method, self.base + path, params=params, json=body, headers=headers)
+            except (httpx.TransportError, httpx.TimeoutException) as e:
+                last = type(e).__name__
+            else:
+                if r.status_code < 400:
+                    return r
+                last = f"HTTP {r.status_code}: {r.text[:300]}"
+                if r.status_code not in (408, 425, 429) and r.status_code < 500:
+                    raise StorageError(f"{method} {path} رُفض ({last})")   # خطأ دائم: لا فائدة من الإعادة
+            if attempt < RETRY_ATTEMPTS - 1:
+                await asyncio.sleep(min(RETRY_BASE_DELAY * (2 ** attempt), 10) * (0.75 + random.random() / 2))
+        raise StorageError(f"{method} {path} فشل بعد {RETRY_ATTEMPTS} محاولات ({last})")
+
+    async def fetch_all(self, table):
+        out, offset = {}, 0
+        while True:
+            r = await self._request("GET", f"/{table}", params={"select": "id,data", "order": "id.asc",
+                                                                 "limit": self.PAGE, "offset": offset})
+            try:
+                rows = r.json()
+            except ValueError as e:
+                raise StorageError(f"رد غير صالح عند قراءة {table}") from e
+            if not rows:
+                return out
+            for row in rows:
+                out[row["id"]] = row["data"]
+            offset += len(rows)      # لا نفترض حجم صفحة ثابتًا (قد يكون max-rows أقل)
+
+    async def upsert(self, table, rows, ignore_duplicates=False):
+        prefer = ("resolution=ignore-duplicates" if ignore_duplicates else "resolution=merge-duplicates") + ",return=minimal"
+        await self._request("POST", f"/{table}", params={"on_conflict": "id"}, body=rows, prefer=prefer)
+
+    async def delete(self, table, ids):
+        quoted = ",".join('"' + i.replace("\\", "\\\\").replace('"', '\\"') + '"' for i in ids)
+        await self._request("DELETE", f"/{table}", params={"id": f"in.({quoted})"}, prefer="return=minimal")
+
+    async def rpc(self, fn, args):
+        r = await self._request("POST", f"/rpc/{fn}", body=args)
+        try:
+            return r.json() if r.content else None
+        except ValueError:
+            return None
+
+
+store = None          # يصبح SupabaseStore بعد init_storage عند ضبط المتغيرات
+snapshots = {}        # آخر نسخة نجح حفظها لكل صف: {اسم_الجدول: {id: json}}
+dirty = set()         # جداول فشل حفظها وتنتظر إعادة المحاولة التلقائية
+
+
+def _dumps(v): return json.dumps(v, ensure_ascii=False, sort_keys=True)
+
+def _write_local(name, data):
+    # وضع التجارب المحلي: كتابة في ملف مؤقت أولًا ثم استبدال الملف الأصلي.
+    target = F(name)
+    temp = target.with_name(target.name + ".tmp")
+    try:
         with open(temp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
         os.replace(temp, target)
+    except OSError as e:
+        raise StorageError(f"تعذر الكتابة على {target}: {e}") from e
 
-products  = load(F("products"), {})
-users     = load(F("users"), {})
-ratings   = load(F("ratings"), {})
-coupons   = load(F("coupons"), {})
-tickets   = load(F("tickets"), {})
-purchases = load(F("purchases"), {})
-payments  = load(F("payments"), {})
-pending_payments = load(F("pending_payments"), {})
-config    = load(F("config"), {})
+async def _persist(name, data):
+    """يرفع إلى Supabase الصفوف التي تغيّرت فقط (ويحذف المحذوف). يحدّث اللقطة بعد نجاح كل دفعة."""
+    table = TABLES[name]
+    snap = snapshots.setdefault(name, {})
+    current = {str(k): _dumps(v) for k, v in data.items()}
+    changed = [k for k, s in current.items() if snap.get(k) != s]
+    removed = [k for k in snap if k not in current]
+    for i in range(0, len(changed), SupabaseStore.UPSERT_BATCH):
+        chunk = changed[i:i + SupabaseStore.UPSERT_BATCH]
+        rows = [{"id": k, "data": json.loads(current[k])} for k in chunk]
+        await store.upsert(table, rows, ignore_duplicates=name in APPEND_ONLY)
+        for k in chunk: snap[k] = current[k]
+    if removed:
+        if name in NO_DELETE:
+            logger.warning("تجاهل حذف %d صف من %s (محمي من الحذف)", len(removed), name)
+            for k in removed: snap.pop(k, None)
+        else:
+            for i in range(0, len(removed), 100):
+                chunk = removed[i:i + 100]
+                await store.delete(table, chunk)
+                for k in chunk: snap.pop(k, None)
 
-config.setdefault("star_per_point", 1)
-config.setdefault("daily_gift", 20)
-config.setdefault("weekly_bonus", 100)
-config.setdefault("streak_bonus", 50)
-config.setdefault("referral_reward", 50)
-config.setdefault("referred_bonus", 25)
-config.setdefault("offers", [{"min":100,"discount":10},{"min":500,"discount":20},{"min":1000,"discount":30}])
-config.setdefault("bundles", [{"points":100,"stars":90},{"points":500,"stars":400},{"points":1000,"stars":700},{"points":5000,"stars":3000}])
-config.setdefault("levels", {"bronze":{"name":"🥉 برونزي","min":0,"discount":0},"silver":{"name":"🥈 فضي","min":500,"discount":5},"gold":{"name":"🥇 ذهبي","min":2000,"discount":10},"diamond":{"name":"💎 ماسي","min":5000,"discount":15}})
-config.setdefault("flash_sale", {"active": False, "discount": 0, "ends": 0})
-config.setdefault("weekly_loyalty_reward", 35)
-config.setdefault("daily_quests", [{"id":"buy","text":"اشتري منتج","reward":20},{"id":"rate","text":"قيّم منتج","reward":10},{"id":"daily","text":"خد هديتك","reward":5}])
+async def save_async(name, data):
+    """يحفظ الجدول. يرفع StorageError عند الفشل (لا يعتبر الفشل نجاحًا) ويبقى الجدول في قائمة إعادة المحاولة."""
+    async with get_lock(name):
+        if store is None:
+            _write_local(name, data)
+            return
+        dirty.add(name)
+        await _persist(name, data)
+        dirty.discard(name)
 
+async def safe_save(name):
+    """حفظ بعد حدث تم بالفعل (مثل دفعة مكتملة): لو فشل نسجّل الخطأ ويعيد الخلفية المحاولة. يرجع True/False."""
+    try:
+        await save_async(name, STORES[name])
+        return True
+    except StorageError as e:
+        logger.error("فشل حفظ %s وستتم إعادة المحاولة تلقائيًا: %s", name, e)
+        return False
+
+async def flush_dirty():
+    for name in list(dirty):
+        await safe_save(name)
+
+def apply_config_defaults():
+    config.setdefault("star_per_point", 1)
+    config.setdefault("daily_gift", 20)
+    config.setdefault("weekly_bonus", 100)
+    config.setdefault("streak_bonus", 50)
+    config.setdefault("referral_reward", 50)
+    config.setdefault("referred_bonus", 25)
+    config.setdefault("offers", [{"min":100,"discount":10},{"min":500,"discount":20},{"min":1000,"discount":30}])
+    config.setdefault("bundles", [{"points":100,"stars":90},{"points":500,"stars":400},{"points":1000,"stars":700},{"points":5000,"stars":3000}])
+    config.setdefault("levels", {"bronze":{"name":"🥉 برونزي","min":0,"discount":0},"silver":{"name":"🥈 فضي","min":500,"discount":5},"gold":{"name":"🥇 ذهبي","min":2000,"discount":10},"diamond":{"name":"💎 ماسي","min":5000,"discount":15}})
+    config.setdefault("flash_sale", {"active": False, "discount": 0, "ends": 0})
+    config.setdefault("weekly_loyalty_reward", 35)
+    config.setdefault("daily_quests", [{"id":"buy","text":"اشتري منتج","reward":20},{"id":"rate","text":"قيّم منتج","reward":10},{"id":"daily","text":"خد هديتك","reward":5}])
+
+async def init_storage():
+    """تحميل كل البيانات من Supabase عند بدء التشغيل. لو فشل التحميل لا يبدأ البوت (حتى لا يكتب فوق بياناتك)."""
+    global store
+    _locks.clear()
+    if SUPABASE_URL and SUPABASE_KEY:
+        check_supabase_key(SUPABASE_KEY)
+        store = SupabaseStore(SUPABASE_URL, SUPABASE_KEY)
+        for name, table in TABLES.items():
+            remote = await store.fetch_all(table)
+            STORES[name].clear(); STORES[name].update(remote)
+            snapshots[name] = {str(k): _dumps(v) for k, v in remote.items()}
+        logger.info("تم تحميل البيانات من Supabase: " + ", ".join(f"{n}={len(STORES[n])}" for n in TABLES))
+    else:
+        if not ALLOW_LOCAL_STORAGE:
+            raise RuntimeError("SUPABASE_URL و SUPABASE_KEY غير موجودين. أضفهما في GitHub Secrets "
+                               "(أو اضبط ALLOW_LOCAL_STORAGE=1 للتجربة المحلية فقط).")
+        store = None
+        for name in TABLES:
+            STORES[name].clear(); STORES[name].update(load(F(name), {}))
+        logger.warning("وضع التخزين المحلي مفعّل: البيانات ستضيع إذا كان التشغيل على GitHub Actions.")
+    unsettled_payments.clear(); unsettled_payments.update(load(UNSETTLED_FILE, {}))
+    apply_config_defaults()
+    await save_async("config", config)
+
+async def close_storage():
+    if store is not None:
+        await store.aclose()
+
+async def migrate_local_to_supabase():
+    """python bot.py --migrate : ينسخ ملفات store_data/*.json القديمة إلى Supabase دون الكتابة فوق أي صف موجود."""
+    if not (SUPABASE_URL and SUPABASE_KEY):
+        print("❌ اضبط SUPABASE_URL و SUPABASE_KEY أولًا."); return 2
+    check_supabase_key(SUPABASE_KEY)
+    st = SupabaseStore(SUPABASE_URL, SUPABASE_KEY)
+    try:
+        for name, table in TABLES.items():
+            if not F(name).is_file():
+                print(f"- {name}: لا يوجد ملف محلي، تخطي"); continue
+            local = load(F(name), {})
+            if not isinstance(local, dict):
+                print(f"- {name}: الملف ليس بالشكل المتوقع، تخطي"); continue
+            remote = await st.fetch_all(table)
+            rows = [{"id": str(k), "data": v} for k, v in local.items() if str(k) not in remote]
+            for i in range(0, len(rows), SupabaseStore.UPSERT_BATCH):
+                await st.upsert(table, rows[i:i + SupabaseStore.UPSERT_BATCH], ignore_duplicates=True)
+            print(f"✅ {name}: محلي={len(local)} | موجود قبل النقل={len(remote)} | تم رفع={len(rows)}")
+    except StorageError as e:
+        print("❌ فشل النقل:", redact(e)); return 1
+    finally:
+        await st.aclose()
+    print("انتهى النقل. لم يُحذف ولم يُستبدل أي صف موجود في Supabase.")
+    return 0
+
+# ---------- مدفوعات لم تُسجَّل بعد (انقطاع Supabase أثناء الدفع) ----------
+def _save_unsettled_local():
+    try:
+        temp = UNSETTLED_FILE.with_name(UNSETTLED_FILE.name + ".tmp")
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(unsettled_payments, f, ensure_ascii=False, indent=2)
+        os.replace(temp, UNSETTLED_FILE)
+    except OSError:
+        logger.exception("تعذر حفظ نسخة المدفوعات غير المسجلة محليًا")
+
+async def settle_payment(uid, charge_id, amount, stars, payload):
+    """يضيف نقاط الدفع مرة واحدة فقط لكل charge_id.
+    يرجع True لو أُضيفت الآن و False لو كانت مضافة من قبل. يرفع StorageError لو تعذر التسجيل في القاعدة."""
+    async with get_lock("settle_payment"):
+        u = get_user(uid)
+        if charge_id in payments or charge_id in u.get("credited_payments", []):
+            return False
+        now = int(time.time())
+        if store is not None:
+            # دالة في القاعدة تسجل الدفعة (مفتاح فريد = charge_id) وتضيف النقاط في عملية واحدة ذرية
+            await store.rpc("credit_payment", {"p_charge_id": charge_id, "p_user_id": int(uid), "p_points": int(amount),
+                                               "p_stars": int(stars), "p_payload": payload, "p_date": now})
+        u["points"] += int(amount)
+        u.setdefault("credited_payments", []).append(charge_id)
+        payments[charge_id] = {"user_id": uid, "points": int(amount), "stars": int(stars), "payload": payload, "date": now}
+        if store is not None:
+            snapshots.setdefault("payments", {})[charge_id] = _dumps(payments[charge_id])
+            dirty.add("users")          # نسخة المستخدم في الذاكرة تُرفع في أقرب حفظ/مزامنة
+        else:
+            await save_async("users", users)
+            await save_async("payments", payments)
+        return True
+
+async def finalize_payment(payload, coupon_code, charge_id):
+    if coupon_code and coupon_code in coupons:
+        coupon = coupons[coupon_code]
+        coupon.setdefault("charge_ids", [])
+        if charge_id not in coupon["charge_ids"]:
+            coupon["charge_ids"].append(charge_id)
+            coupon["used"] = int(coupon.get("used", 0)) + 1
+            await safe_save("coupons")
+    pending_payments.pop(payload, None)
+    await safe_save("pending_payments")
+
+async def retry_unsettled(bot):
+    for charge_id, rec in list(unsettled_payments.items()):
+        try:
+            await settle_payment(rec["user_id"], charge_id, rec["points"], rec["stars"], rec["payload"])
+        except StorageError as e:
+            rec["attempts"] = int(rec.get("attempts", 0)) + 1
+            logger.warning("إعادة تسجيل الدفعة %s فشلت (محاولة %s): %s", charge_id, rec["attempts"], e)
+            continue
+        unsettled_payments.pop(charge_id, None)
+        _save_unsettled_local()
+        await finalize_payment(rec["payload"], rec.get("coupon", ""), charge_id)
+        try:
+            await bot.send_message(int(rec["user_id"]), f"✅ تمت إضافة {rec['points']} نقطة لحسابك بعد تأخر مؤقت. شكرًا لصبرك!")
+        except Exception:
+            logger.warning("تعذر إشعار المستخدم بإتمام الدفعة %s", charge_id)
+
+def cleanup_pending():
+    cutoff = int(time.time()) - 24 * 3600
+    keep = {r.get("payload") for r in unsettled_payments.values()}
+    stale = [k for k, v in pending_payments.items() if int(v.get("created_at", 0)) < cutoff and k not in keep]
+    for k in stale: pending_payments.pop(k, None)
+    return bool(stale)
+
+async def background_loop(bot):
+    """كل 30 ثانية: يعيد حفظ الجداول الفاشلة، ويعيد تسجيل المدفوعات المعلقة، وينظف الفواتير القديمة."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await flush_dirty()
+            if unsettled_payments: await retry_unsettled(bot)
+            if cleanup_pending(): await safe_save("pending_payments")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("خطأ في المهمة الخلفية")
+
+# ============ منطق المتجر ============
 def is_admin(uid): return uid == ADMIN_ID
 
 def get_user(uid):
@@ -122,6 +472,10 @@ def short_name(name, price):
     txt = f"{name} - {price}"
     return txt[:64] if len(txt) > 64 else txt
 
+def _retry_secs(e):
+    ra = getattr(e, "retry_after", 1)
+    return (ra.total_seconds() if hasattr(ra, "total_seconds") else float(ra)) + 1
+
 def main_kb(uid):
     u = get_user(uid); lvl = get_level(uid)
     b = [
@@ -157,18 +511,19 @@ AI_CHAT = 1000
 # ================== المستخدم ==================
 async def start(update, context):
     uid = update.effective_user.id
+    is_new = str(uid) not in users          # الإحالة تُحتسب للمستخدم الجديد فقط (منع تبادل المكافآت بين حسابات قديمة)
     u = get_user(uid)
     if u["banned"]:
         await update.message.reply_text("🚫 انت محظور من استخدام البوت")
         return
-    
+
     u["first_name"] = update.effective_user.first_name or "مستخدم"
     await save_async("users", users)
-    
+
     args = context.args
     if args and args[0].startswith("ref_"):
         ref_id = args[0][4:]
-        if ref_id != str(uid) and ref_id in users:
+        if is_new and ref_id != str(uid) and ref_id in users:
             uu = get_user(uid)
             if not uu["referred_by"]:
                 uu["referred_by"] = ref_id
@@ -176,7 +531,7 @@ async def start(update, context):
                 uu["points"] += config["referred_bonus"]
                 await save_async("users", users)
                 try: await context.bot.send_message(int(ref_id), f"🎉 حد دخل من لينكك! +{config['referral_reward']}")
-                except: pass
+                except Exception: pass
     u = get_user(uid)
     txt = (f"👋 أهلاً {esc(u.get('first_name',''))}!\n💰 نقاطك: {u['points']}\n"
            f"🏅 مستواك: {get_level(uid)['name']}\n🔥 streak: {u['streak']} يوم")
@@ -228,7 +583,7 @@ async def daily_q(update, context):
     bonus += config["streak_bonus"] * (u["streak"] // 30)
     u["points"] += config["daily_gift"] + bonus
     await save_async("users", users)
-    r = await complete_quest(q.from_user.id, "daily")
+    r = await quest_bonus(q.from_user.id, "daily")
     txt = f"🎁 +{config['daily_gift']}\n🔥 streak: {u['streak']} يوم"
     if bonus: txt += f"\n🎉 بونص +{bonus}!"
     if r: txt += f"\n🎯 +{r} مهمة"
@@ -284,6 +639,14 @@ async def complete_quest(uid, qid):
             await save_async("users", users); return quest["reward"]
     return 0
 
+async def quest_bonus(uid, qid):
+    """مكافأة المهمة تأتي بعد عملية أساسية نجحت؛ فشل حفظها لا يجب أن يُفشل العملية الأساسية (تُعاد محاولة الحفظ تلقائيًا)."""
+    try:
+        return await complete_quest(uid, qid)
+    except StorageError as e:
+        logger.error("تعذر حفظ مكافأة المهمة %s وستتم إعادة المحاولة: %s", qid, e)
+        return 0
+
 async def referral_q(update, context):
     q = update.callback_query; await q.answer()
     link = f"https://t.me/{BOT_USERNAME}?start=ref_{q.from_user.id}"
@@ -336,14 +699,6 @@ async def birthday_recv(update, context):
 
         # سنة كبيسة مرجعية لقبول 29 فبراير والتحقق من الأيام الفعلية.
         datetime.strptime(f"2000-{month:02d}-{day:02d}", "%Y-%m-%d")
-        u = get_user(update.effective_user.id)
-        u["birthday"] = f"{day:02d}-{month:02d}"
-        await save_async("users", users)
-        await update.message.reply_text(
-            f"✅ اتسجل تاريخ ميلادك: {u['birthday']} 🎂",
-            reply_markup=main_kb(update.effective_user.id)
-        )
-        return ConversationHandler.END
     except (ValueError, TypeError):
         await update.message.reply_text(
             "⚠️ التاريخ غير صحيح. اكتب يوم-شهر، مثال 29-07.\n"
@@ -351,6 +706,14 @@ async def birthday_recv(update, context):
             "يمكنك كتابة 29-02 للسنة الكبيسة."
         )
         return BIRTHDAY_INPUT
+    u = get_user(update.effective_user.id)
+    u["birthday"] = f"{day:02d}-{month:02d}"
+    await save_async("users", users)
+    await update.message.reply_text(
+        f"✅ اتسجل تاريخ ميلادك: {u['birthday']} 🎂",
+        reply_markup=main_kb(update.effective_user.id)
+    )
+    return ConversationHandler.END
 
 async def search_start(update, context):
     q = update.callback_query; await q.answer()
@@ -382,16 +745,21 @@ async def view_q(update, context):
     if pid not in products: return
     p = products[pid]; a = avg(pid)
     stars = "★"*int(round(a)) + "☆"*(5-int(round(a)))
-    txt = f"<b>{esc(p['name'])}</b>\n{esc(p['desc'])}\n\n💰 {p['points_price']} نقطة\n⭐ {stars} ({a:.1f}/5)"
+    txt = f"<b>{esc(p['name'])}</b>\n{esc(str(p.get('desc', ''))[:2500])}\n\n💰 {p['points_price']} نقطة\n⭐ {stars} ({a:.1f}/5)"
     kb = [[InlineKeyboardButton(f"✅ اشتري بـ {p['points_price']}", callback_data=f"buy_{pid}", style="success")],
           [InlineKeyboardButton("⭐ قيّم", callback_data=f"rate_menu_{pid}", style="primary")],
           [InlineKeyboardButton("🔙 رجوع", callback_data="shop", style="danger")]]
-    
+    markup = InlineKeyboardMarkup(kb)
+
     try:
         if p.get("photo"):
-            sent_msg = await q.message.reply_photo(p["photo"], caption=txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+            if len(txt) <= 1000:        # حد تيليجرام للتعليق 1024 حرفًا؛ الوصف الطويل كان يفشل بصمت
+                await q.message.reply_photo(p["photo"], caption=txt, parse_mode="HTML", reply_markup=markup)
+            else:
+                await q.message.reply_photo(p["photo"])
+                await q.message.reply_text(txt, parse_mode="HTML", reply_markup=markup)
         else:
-            sent_msg = await q.message.reply_text(txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+            await q.message.reply_text(txt, parse_mode="HTML", reply_markup=markup)
         try: await q.message.delete()
         except BadRequest: pass
     except Exception as e:
@@ -436,10 +804,15 @@ async def buy_tool_q(update, context):
             "order_id": order_id, "pid": pid, "name": p["name"],
             "price": price, "date": int(time.time()), "status": "مكتمل"
         })
-        await save_async("users", users)
-        await save_async("purchases", purchases)
+        saved_users = await safe_save("users")
+        saved_purchases = await safe_save("purchases")
 
-    reward = await complete_quest(q.from_user.id, "buy")
+    if not (saved_users and saved_purchases):
+        await q.message.reply_text(f"⚠️ تم تسليم المنتج وخصم النقاط، لكن تسجيل الطلب #{order_id} تأخر بسبب مشكلة مؤقتة. "
+                                   "هتتم إعادة الحفظ تلقائيًا ولا داعي لتكرار الشراء.")
+        try: await context.bot.send_message(ADMIN_ID, f"⚠️ تعذر حفظ طلب #{order_id} للمستخدم {uid} (تتم إعادة المحاولة تلقائيًا).")
+        except Exception: pass
+    reward = await quest_bonus(q.from_user.id, "buy")
     txt = f"✅ تم الطلب بنجاح!\n🧾 رقم الطلب: #{order_id}\n📦 {esc(p['name'])}\n💰 رصيدك: {u['points']}"
     if reward:
         txt += f"\n🎯 مكافأة المهمة: +{reward} نقطة"
@@ -463,7 +836,9 @@ async def rate_q(update, context):
     if pid not in products:
         await q.answer(); return
     try: score = int(s)
-    except:
+    except ValueError:
+        await q.answer(); return
+    if not 1 <= score <= 5:
         await q.answer(); return
     voters = ratings.setdefault(f"__v_{pid}", [])
     if q.from_user.id in voters:
@@ -472,7 +847,7 @@ async def rate_q(update, context):
     voters.append(q.from_user.id)
     ratings.setdefault(pid, []).append(score)
     await save_async("ratings", ratings)
-    r = await complete_quest(q.from_user.id, "rate")
+    r = await quest_bonus(q.from_user.id, "rate")
     txt = f"⭐ شكراً! {score} نجوم" + (f"\n🎯 +{r} مهمة" if r else "")
     await safe_edit(q.message, txt, main_kb(q.from_user.id))
 
@@ -497,7 +872,7 @@ async def bundle_selected(update, context):
         b = config["bundles"][idx]
         context.user_data["buy_amount"] = b["points"]
         context.user_data["buy_stars"] = b["stars"]
-    except:
+    except (ValueError, IndexError, KeyError):
         await buy_points_start(update, context)
         return BUY_PICK
 
@@ -516,7 +891,7 @@ async def buy_amount_recv(update, context):
     try:
         amount = int(update.message.text.strip())
         if amount <= 0 or amount > 100000: raise ValueError
-    except:
+    except ValueError:
         await update.message.reply_text("⚠️ اكتب رقم 1-100000"); return BUY_AMOUNT
     context.user_data["buy_amount"] = amount
     stars, disc = calc_stars(amount, update.effective_user.id)
@@ -538,12 +913,12 @@ async def coupon_recv(update, context):
     if code in coupons and int(coupons[code].get("used", 0)) < int(coupons[code].get("uses", 0)) and 0 < int(coupons[code].get("discount", 0)) < 100:
         disc = coupons[code]["discount"]
         context.user_data["coupon"] = code
-        stars = int(base_stars * (100-disc) / 100)
-        context.user_data["buy_stars"] = max(1, stars)
+        stars = max(1, int(base_stars * (100-disc) / 100))   # السعر المعروض = السعر الفعلي (حد أدنى 1)
+        context.user_data["buy_stars"] = stars
         await update.message.reply_text(f"✅ كوبون {disc}%!\n⭐ السعر الجديد: {stars}")
     else:
         await update.message.reply_text("❌ كوبون غلط")
-    
+
     amount = context.user_data["buy_amount"]; stars = context.user_data["buy_stars"]
     kb = [[InlineKeyboardButton(f"✅ ادفع {stars}⭐", callback_data="confirm_buy", style="success")],
           [InlineKeyboardButton("❌ إلغاء", callback_data="cancel_buy", style="danger")]]
@@ -574,14 +949,18 @@ async def confirm_buy_q(update, context):
         "user_id": q.from_user.id, "points": int(amount), "stars": int(stars),
         "coupon": coupon_code, "created_at": int(time.time())
     }
-    await save_async("pending_payments", pending_payments)
+    try:
+        await save_async("pending_payments", pending_payments)
+    except StorageError:
+        pending_payments.pop(payload, None)      # لا نرسل فاتورة لا نستطيع تسجيلها
+        raise
     try:
         await q.message.reply_invoice(title=f"{amount} نقطة", description=f"شراء {amount} نقطة",
             payload=payload, provider_token="", currency="XTR",
             prices=[LabeledPrice(f"{amount} نقطة", stars)])
     except Exception:
         pending_payments.pop(payload, None)
-        await save_async("pending_payments", pending_payments)
+        await safe_save("pending_payments")
         raise
     context.user_data.clear()
     return ConversationHandler.END
@@ -626,8 +1005,10 @@ async def success_pay(update, context):
     # Telegram may retry an update. Never credit the same charge twice.
     if charge_id in payments or charge_id in u.get("credited_payments", []):
         pending_payments.pop(pay.invoice_payload, None)
-        await save_async("pending_payments", pending_payments)
+        await safe_save("pending_payments")
         return
+    if charge_id in unsettled_payments:
+        return          # قيد إعادة التسجيل التلقائي
 
     pending = pending_payments.get(pay.invoice_payload)
     if not pending or int(pending.get("user_id", 0)) != uid:
@@ -639,26 +1020,25 @@ async def success_pay(update, context):
 
     amount = int(pending["points"])
     coupon_code = pending.get("coupon", "")
-    u["points"] += amount
-    u.setdefault("credited_payments", []).append(charge_id)
-    await save_async("users", users)
+    try:
+        await settle_payment(uid, charge_id, amount, int(pay.total_amount), pay.invoice_payload)
+    except StorageError as e:
+        # الدفع تم فعلًا في تيليجرام: لا نضيع النقاط. نحفظ الدفعة وتُعاد محاولة تسجيلها تلقائيًا كل 30 ثانية.
+        unsettled_payments[charge_id] = {"user_id": uid, "points": amount, "stars": int(pay.total_amount),
+                                         "payload": pay.invoice_payload, "coupon": coupon_code,
+                                         "created_at": int(time.time()), "attempts": 1}
+        _save_unsettled_local()
+        logger.error("تعذر تسجيل الدفعة %s الآن وستتم إعادة المحاولة: %s", charge_id, e)
+        await update.message.reply_text("✅ استلمنا دفعتك، لكن تسجيل النقاط تأخر بسبب مشكلة مؤقتة. "
+                                        "هتتضاف نقاطك تلقائيًا خلال دقائق وهنبلغك. "
+                                        f"احتفظ برقم العملية: {charge_id}")
+        try:
+            await context.bot.send_message(ADMIN_ID, f"⚠️ دفعة معلّقة بانتظار التسجيل\nالمستخدم: {uid}\n"
+                                           f"النقاط: {amount}\nرقم العملية: {charge_id}\n(تتم إعادة المحاولة تلقائيًا)")
+        except Exception: pass
+        return
 
-    payments[charge_id] = {
-        "user_id": uid, "points": amount, "stars": int(pay.total_amount),
-        "payload": pay.invoice_payload, "date": int(time.time())
-    }
-    await save_async("payments", payments)
-
-    if coupon_code and coupon_code in coupons:
-        coupon = coupons[coupon_code]
-        coupon.setdefault("charge_ids", [])
-        if charge_id not in coupon["charge_ids"]:
-            coupon["charge_ids"].append(charge_id)
-            coupon["used"] = int(coupon.get("used", 0)) + 1
-            await save_async("coupons", coupons)
-
-    pending_payments.pop(pay.invoice_payload, None)
-    await save_async("pending_payments", pending_payments)
+    await finalize_payment(pay.invoice_payload, coupon_code, charge_id)
     await update.message.reply_text(
         f"✅ تم الدفع بنجاح!\n+{amount} نقطة\n💰 رصيدك: {u['points']}",
         reply_markup=main_kb(uid)
@@ -675,23 +1055,24 @@ async def support_recv(update, context):
     tid = uuid.uuid4().hex[:6].upper()
     msg = update.message
     text = msg.text or msg.caption or "📸 مرفق"
-    
+
     tickets[tid] = {"uid": uid, "msg": text, "date": int(time.time()), "replied": False}
     await save_async("tickets", tickets)
-    
+
     await update.message.reply_text("✅ وصلت! هنرد عليك قريب", reply_markup=main_kb(uid))
     try:
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("💬 رد", callback_data=f"reply_ticket_{tid}", style="primary")]])
         caption = f"📩 تذكرة #{tid}\nمن: {uid}\n\n{text}"
         if msg.photo:
-            await context.bot.send_photo(ADMIN_ID, msg.photo[-1].file_id, caption=caption, reply_markup=kb)
+            await context.bot.send_photo(ADMIN_ID, msg.photo[-1].file_id, caption=caption[:1000], reply_markup=kb)
         elif msg.video:
-            await context.bot.send_video(ADMIN_ID, msg.video.file_id, caption=caption, reply_markup=kb)
+            await context.bot.send_video(ADMIN_ID, msg.video.file_id, caption=caption[:1000], reply_markup=kb)
         elif msg.document:
-            await context.bot.send_document(ADMIN_ID, msg.document.file_id, caption=caption, reply_markup=kb)
+            await context.bot.send_document(ADMIN_ID, msg.document.file_id, caption=caption[:1000], reply_markup=kb)
         else:
-            await context.bot.send_message(ADMIN_ID, caption, reply_markup=kb)
-    except: pass
+            await context.bot.send_message(ADMIN_ID, caption[:4000], reply_markup=kb)
+    except Exception:
+        logger.exception("تعذر إرسال إشعار التذكرة %s للمدير", tid)
     return ConversationHandler.END
 
 # ================== الأدمن ==================
@@ -748,7 +1129,7 @@ async def add_price(update, context):
         pr = int(update.message.text.strip())
         if pr <= 0: raise ValueError
         context.user_data["pr"] = pr
-    except:
+    except ValueError:
         await update.message.reply_text("⚠️ رقم موجب"); return ADD_PRICE
     await update.message.reply_text("📝 الوصف:"); return ADD_DESC
 
@@ -769,6 +1150,32 @@ async def add_category(update, context):
     context.user_data["cat"] = None if txt.lower() == "skip" else txt
     await update.message.reply_text("📎 ابعت ملف (document)، صورة، فيديو، أو skip:"); return ADD_FILE
 
+async def send_with_retry(make_call, tries=3):
+    """يرسل مع احترام RetryAfter (الرسالة لا تضيع عند الضغط)، ويرجع True/False."""
+    for _ in range(tries):
+        try:
+            await make_call()
+            return True
+        except RetryAfter as e:
+            await asyncio.sleep(_retry_secs(e))
+        except Exception:
+            return False
+    return False
+
+async def notify_new_product(bot, admin_chat_id, product):
+    """إشعار المستخدمين بمنتج جديد في مهمة خلفية حتى لا يتجمد البوت أثناء الإرسال."""
+    sent = 0
+    notice = f"🆕 منتج جديد في المتجر!\n📦 {product['name']}\n💰 السعر: {product['points_price']} نقطة\n\nافتح المتجر وشوف التفاصيل."
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🛍️ افتح المتجر", callback_data="shop", style="primary")]])
+    for uid, user_data in list(users.items()):
+        if user_data.get("banned"):
+            continue
+        if await send_with_retry(lambda: bot.send_message(int(uid), notice, reply_markup=kb)):
+            sent += 1
+            if sent % 25 == 0:
+                await asyncio.sleep(1)
+    await bot.send_message(admin_chat_id, f"✅ تم إرسال الإشعار إلى {sent} مستخدم.")
+
 async def add_file(update, context):
     if not is_admin(update.effective_user.id):
         if update.message:
@@ -783,24 +1190,14 @@ async def add_file(update, context):
     pid = str(max([int(k) for k in products] + [0]) + 1)
     products[pid] = {"name": context.user_data["n"], "points_price": context.user_data["pr"],
         "desc": context.user_data["d"], "photo": photo, "file": doc, "video": video, "category": context.user_data.get("cat")}
-    await save_async("products", products)
+    try:
+        await save_async("products", products)
+    except StorageError:
+        products.pop(pid, None)       # لا نعلن منتجًا لم يُحفظ
+        raise
     await update.message.reply_text(f"✅ المنتج اتضاف بنجاح!\n🆔 ID: {pid}\n📢 جاري إرسال إشعار للمستخدمين... ")
-    sent = 0
-    for uid, user_data in list(users.items()):
-        if user_data.get("banned"):
-            continue
-        try:
-            notice = f"🆕 منتج جديد في المتجر!\n📦 {products[pid]['name']}\n💰 السعر: {products[pid]['points_price']} نقطة\n\nافتح المتجر وشوف التفاصيل."
-            await context.bot.send_message(int(uid), notice,
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛍️ افتح المتجر", callback_data="shop", style="primary")]]))
-            sent += 1
-            if sent % 25 == 0:
-                await asyncio.sleep(1)
-        except RetryAfter as e:
-            await asyncio.sleep(e.retry_after + 1)
-        except Exception:
-            pass
-    await update.message.reply_text(f"✅ تم إرسال الإشعار إلى {sent} مستخدم.")
+    context.application.create_task(
+        notify_new_product(context.bot, update.effective_chat.id, products[pid]), update=update)
     context.user_data.clear(); return ConversationHandler.END
 
 async def del_start(update, context):
@@ -819,6 +1216,10 @@ async def del_confirm(update, context):
     if pid in products:
         del products[pid]
         await save_async("products", products)
+        # تنظيف تقييمات المنتج المحذوف حتى لا يرثها منتج جديد يأخذ نفس الرقم
+        if pid in ratings or f"__v_{pid}" in ratings:
+            ratings.pop(pid, None); ratings.pop(f"__v_{pid}", None)
+            await save_async("ratings", ratings)
     await safe_edit(q.message, "✅ اتحذف", InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="admin_panel", style="danger")]]))
 
 async def list_q(update, context):
@@ -835,31 +1236,29 @@ async def broadcast_start(update, context):
     await safe_edit(q.message, f"📢 ابعت الرسالة ({len(users)} مستخدم):")
     return BROADCAST_MSG
 
+async def run_broadcast(bot, msg, status):
+    text = msg.text or msg.caption or ""
+    sent, failed = 0, 0
+    for uid in list(users.keys()):
+        if users[uid].get("banned"): continue
+        if msg.photo: call = lambda: bot.send_photo(int(uid), msg.photo[-1].file_id, caption=text or None)
+        elif msg.video: call = lambda: bot.send_video(int(uid), msg.video.file_id, caption=text or None)
+        elif msg.document: call = lambda: bot.send_document(int(uid), msg.document.file_id, caption=text or None)
+        else: call = lambda: bot.send_message(int(uid), text)
+        if await send_with_retry(call, tries=5): sent += 1
+        else: failed += 1
+        if sent > 0 and sent % 25 == 0: await asyncio.sleep(1)
+    await status.edit_text(f"✅ {sent} وصلت\n❌ {failed} فشلت")
+
 async def broadcast_recv(update, context):
     if not is_admin(update.effective_user.id):
         if update.message:
             await update.message.reply_text("⛔ غير مصرح لك.")
         return ConversationHandler.END
-    msg = update.message; text = msg.text or msg.caption or ""
-    sent, failed = 0, 0
+    msg = update.message
     status = await msg.reply_text("⏳ جاري...")
-    for uid in list(users.keys()):
-        if users[uid].get("banned"): continue
-        while True:
-            try:
-                if msg.photo: await context.bot.send_photo(int(uid), msg.photo[-1].file_id, caption=text or None)
-                elif msg.video: await context.bot.send_video(int(uid), msg.video.file_id, caption=text or None)
-                elif msg.document: await context.bot.send_document(int(uid), msg.document.file_id, caption=text or None)
-                else: await context.bot.send_message(int(uid), text)
-                sent += 1
-                break
-            except RetryAfter as e:
-                await asyncio.sleep(e.retry_after + 1)
-            except Exception:
-                failed += 1
-                break
-        if sent > 0 and sent % 25 == 0: await asyncio.sleep(1)
-    await status.edit_text(f"✅ {sent} وصلت\n❌ {failed} فشلت")
+    # يعمل في الخلفية: البث الطويل كان يجمّد كل ردود البوت حتى ينتهي
+    context.application.create_task(run_broadcast(context.bot, msg, status), update=update)
     return ConversationHandler.END
 
 async def stats_q(update, context):
@@ -915,11 +1314,12 @@ async def coupon_disc_recv(update, context):
         if update.message:
             await update.message.reply_text("⛔ غير مصرح لك.")
         return ConversationHandler.END
-    try: 
+    try:
         disc = int(update.message.text.strip())
         if not (0 < disc < 100): raise ValueError
         context.user_data["cdisc"] = disc
-    except: await update.message.reply_text("⚠️ رقم بين 1 و 99"); return COUPON_DISC
+    except ValueError:
+        await update.message.reply_text("⚠️ رقم بين 1 و 99"); return COUPON_DISC
     await update.message.reply_text("🔢 عدد الاستخدامات:"); return COUPON_USES
 
 async def coupon_uses_recv(update, context):
@@ -927,10 +1327,11 @@ async def coupon_uses_recv(update, context):
         if update.message:
             await update.message.reply_text("⛔ غير مصرح لك.")
         return ConversationHandler.END
-    try: 
+    try:
         uses = int(update.message.text.strip())
         if uses <= 0: raise ValueError
-    except: await update.message.reply_text("⚠️ رقم أكبر من 0"); return COUPON_USES
+    except ValueError:
+        await update.message.reply_text("⚠️ رقم أكبر من 0"); return COUPON_USES
     name = context.user_data["cname"]
     coupons[name] = {"discount": context.user_data["cdisc"], "uses": uses, "used": 0}
     await save_async("coupons", coupons)
@@ -943,7 +1344,7 @@ async def tickets_list_q(update, context):
     open_t = {k:v for k,v in tickets.items() if not v["replied"]}
     if not open_t:
         await safe_edit(q.message, "📭 مفيش تذاكر", InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="admin_panel", style="danger")]])); return
-    
+
     kb = []
     for tid,t in list(open_t.items())[:10]:
         kb.append([InlineKeyboardButton(f"رد على تذكرة {tid}", callback_data=f"reply_ticket_{tid}", style="primary")])
@@ -970,10 +1371,12 @@ async def admin_reply_recv(update, context):
     t = tickets[tid]
     try:
         await context.bot.send_message(int(t["uid"]), f"📞 رد الدعم:\n\n{update.message.text}")
-        t["replied"] = True; await save_async("tickets", tickets)
-        await update.message.reply_text("✅ اتبعت!")
     except Exception as e:
-        await update.message.reply_text(f"❌ فشل: {e}")
+        await update.message.reply_text(f"❌ فشل: {redact(e)}")
+        context.user_data.clear(); return ConversationHandler.END
+    t["replied"] = True
+    await save_async("tickets", tickets)
+    await update.message.reply_text("✅ اتبعت!")
     context.user_data.clear(); return ConversationHandler.END
 
 async def ban_user_start(update, context):
@@ -1021,16 +1424,24 @@ async def set_rate_cmd(update, context):
     if not is_admin(update.effective_user.id): return
     if not context.args:
         await update.message.reply_text("⚠️ Usage: /setrate 1"); return
-    try: config["star_per_point"] = int(context.args[0]); await save_async("config", config)
-    except: await update.message.reply_text("⚠️ اكتب رقم صحيح"); return
+    try:
+        value = int(context.args[0])
+        if value < 1: raise ValueError
+    except ValueError:
+        await update.message.reply_text("⚠️ اكتب رقم صحيح أكبر من 0"); return
+    config["star_per_point"] = value; await save_async("config", config)
     await update.message.reply_text(f"✅ سعر النقطة بقى {config['star_per_point']}⭐")
 
 async def set_daily_cmd(update, context):
     if not is_admin(update.effective_user.id): return
     if not context.args:
         await update.message.reply_text("⚠️ Usage: /setdaily 20"); return
-    try: config["daily_gift"] = int(context.args[0]); await save_async("config", config)
-    except: await update.message.reply_text("⚠️ اكتب رقم صحيح"); return
+    try:
+        value = int(context.args[0])
+        if value < 0: raise ValueError
+    except ValueError:
+        await update.message.reply_text("⚠️ اكتب رقم صحيح (صفر أو أكبر)"); return
+    config["daily_gift"] = value; await save_async("config", config)
     await update.message.reply_text(f"✅ الهدية اليومية بقت {config['daily_gift']}")
 
 async def set_offers_cmd(update, context):
@@ -1041,8 +1452,8 @@ async def set_offers_cmd(update, context):
         offers = [{"min":int(a.split(":")[0]),"discount":int(a.split(":")[1])} for a in context.args]
         if any(o["min"] < 1 or not 0 <= o["discount"] <= 90 for o in offers): raise ValueError
         offers.sort(key=lambda x: x["min"])
-        config["offers"] = offers; await save_async("config", config)
-    except: await update.message.reply_text("⚠️ صيغة غلط"); return
+    except (ValueError, IndexError): await update.message.reply_text("⚠️ صيغة غلط"); return
+    config["offers"] = offers; await save_async("config", config)
     await update.message.reply_text("✅ العروض اتحدثت")
 
 async def cancel(update, context):
@@ -1081,6 +1492,7 @@ def manager_report():
             f"عدد الكوبونات: {len(coupons)}\n"
             f"تذاكر الدعم التي لم يتم الرد عليها: {open_tickets}\n"
             f"عدد المدفوعات المسجلة: {len(payments)}\n"
+            f"مدفوعات بانتظار التسجيل: {len(unsettled_payments)}\n"
             + "آخر الأخطاء المسجلة: " + (" | ".join(recent_errors[-5:]) if recent_errors else "لا توجد أخطاء مسجلة منذ بدء التشغيل"))
 
 
@@ -1102,7 +1514,7 @@ async def ask_openrouter(messages):
         return "⚠️ خدمة الذكاء الاصطناعي تأخرت في الرد. جرّب مرة أخرى بعد قليل."
     except httpx.HTTPStatusError as e:
         return f"⚠️ خدمة الذكاء الاصطناعي رفضت الطلب (HTTP {e.response.status_code}). راجع المفتاح والرصيد وإعدادات النموذج."
-    except (httpx.HTTPError, KeyError, IndexError, ValueError) as e:
+    except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError, AttributeError):
         logger.exception("OpenRouter request failed")
         return "⚠️ تعذر الاتصال بموظف الذكاء الاصطناعي حاليًا. تم تسجيل المشكلة في سجل التشغيل."
 
@@ -1223,13 +1635,17 @@ async def help_cmd(update, context):
     await update.message.reply_text(txt, reply_markup=main_kb(update.effective_user.id))
 
 async def post_init(app: Application):
+    await init_storage()          # تحميل البيانات من Supabase قبل استقبال أي تحديث
     user_commands = [
         BotCommand("start", "القائمة الرئيسية"),
         BotCommand("help", "المساعدة وكل الأوامر"),
         BotCommand("cancel", "إلغاء أي عملية"),
     ]
-    await app.bot.set_my_commands(user_commands)
-    
+    try:
+        await app.bot.set_my_commands(user_commands)
+    except Exception as e:
+        logger.error(f"Failed to set user commands: {redact(e)}")
+
     admin_commands = [
         BotCommand("start", "القائمة الرئيسية"),
         BotCommand("help", "المساعدة"),
@@ -1242,26 +1658,46 @@ async def post_init(app: Application):
     try:
         await app.bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=ADMIN_ID))
     except Exception as e:
-        logger.error(f"Failed to set admin commands: {e}")
+        logger.error(f"Failed to set admin commands: {redact(e)}")
+    app.bot_data["bg_task"] = asyncio.create_task(background_loop(app.bot))
+
+async def post_shutdown(app: Application):
+    task = app.bot_data.get("bg_task")
+    if task:
+        task.cancel()
+        try: await task
+        except (asyncio.CancelledError, Exception): pass
+    try:
+        await flush_dirty()         # آخر محاولة لحفظ أي جدول معلّق قبل الإغلاق
+    finally:
+        await close_storage()
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.error("Exception while handling an update:", exc_info=context.error)
-    recent_errors.append(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | {type(context.error).__name__}: {str(context.error)[:500]}")
+    err = context.error
+    logger.error("Exception while handling an update:", exc_info=err)
+    recent_errors.append(redact(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | {type(err).__name__}: {str(err)[:500]}"))
     del recent_errors[:-20]
+    if isinstance(err, StorageError) and isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text("⚠️ حصلت مشكلة مؤقتة في حفظ البيانات. حاول تاني بعد شوية.")
+        except Exception:
+            pass
     try:
         err_txt = ("🚨 تنبيه خطأ في البوت\n"
-                   f"النوع: {type(context.error).__name__}\n"
-                   f"التفاصيل: {str(context.error)[:2500]}\n\n"
+                   f"النوع: {type(err).__name__}\n"
+                   f"التفاصيل: {redact(str(err))[:2500]}\n\n"
                    "تم تسجيل الخطأ في سجل التشغيل. أرسل التفاصيل لموظف AI لتحليل السبب واقتراح إصلاح؛ "
                    "لن يغيّر الموظف ملفات الكود أو ينشرها تلقائيًا.")
         await context.bot.send_message(ADMIN_ID, err_txt[:4000])
     except Exception:
         logger.exception("Could not notify admin about error")
 
-def main():
+def build_application():
     if not TOKEN:
         raise RuntimeError("متغير BOT_TOKEN غير موجود. أضفه في GitHub Secrets واربطه بملف YAML.")
-    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    if not (SUPABASE_URL and SUPABASE_KEY) and not ALLOW_LOCAL_STORAGE:
+        raise RuntimeError("SUPABASE_URL و SUPABASE_KEY غير موجودين. أضفهما في GitHub Secrets واربطهما بملف YAML.")
+    app = (Application.builder().token(TOKEN).post_init(post_init).post_shutdown(post_shutdown).build())
 
     add_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(add_start, pattern="^add_product$")],
@@ -1293,7 +1729,8 @@ def main():
 
     broadcast_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(broadcast_start, pattern="^broadcast$")],
-        states={BROADCAST_MSG:[MessageHandler(filters.TEXT | filters.PHOTO | filters.VIDEO | filters.Document.ALL, broadcast_recv)]},
+        # (TEXT & ~COMMAND): كان /cancel يُرسل لكل المستخدمين كأنه رسالة بث
+        states={BROADCAST_MSG:[MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.PHOTO | filters.VIDEO | filters.Document.ALL, broadcast_recv)]},
         fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
 
     support_conv = ConversationHandler(
@@ -1329,7 +1766,7 @@ def main():
         entry_points=[CallbackQueryHandler(ban_user_start, pattern="^ban_user$")],
         states={BAN_INPUT:[MessageHandler(filters.TEXT & ~filters.COMMAND, ban_user_recv)]},
         fallbacks=[CommandHandler("cancel", cancel)], per_chat=True, per_user=True)
-        
+
     unban_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(unban_user_start, pattern="^unban_user$")],
         states={UNBAN_INPUT:[MessageHandler(filters.TEXT & ~filters.COMMAND, unban_user_recv)]},
@@ -1351,7 +1788,7 @@ def main():
     app.add_handler(CommandHandler("setdaily", set_daily_cmd))
     app.add_handler(CommandHandler("setoffers", set_offers_cmd))
     app.add_handler(CommandHandler("cancel", cancel))
-    
+
     for c in [add_conv, buy_conv, broadcast_conv, support_conv, birthday_conv, search_conv, coupon_conv, ticket_conv, ban_conv, unban_conv, ai_manager_conv]:
         app.add_handler(c)
 
@@ -1382,9 +1819,14 @@ def main():
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, success_pay))
 
     app.add_error_handler(error_handler)
+    return app
 
+def main():
+    app = build_application()
     print("✅ البوت شغال...")
     app.run_polling()
 
 if __name__ == "__main__":
+    if "--migrate" in sys.argv:
+        sys.exit(asyncio.run(migrate_local_to_supabase()))
     main()
